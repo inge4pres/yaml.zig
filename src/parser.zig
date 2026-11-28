@@ -105,7 +105,9 @@ pub const Parser = struct {
     }
 
     fn parseScalar(self: *Parser, scalar: Token.Scalar) !Value {
-        const val = try schema.resolveScalar(self.allocator, scalar.value, self.current_tag);
+        // YAML 1.2 resolves only plain scalars implicitly: an untagged quoted or block scalar is a string.
+        const tag: ?[]const u8 = self.current_tag orelse if (scalar.style == .plain) null else "!!str";
+        const val = try schema.resolveScalar(self.allocator, scalar.value, tag);
         self.current_tag = null;
         return val;
     }

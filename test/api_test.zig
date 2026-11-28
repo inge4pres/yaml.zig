@@ -240,3 +240,23 @@ test "api: memory cleanup" {
     try testing.expectEqual(@as(usize, 1), map.count());
     // Memory will be checked by testing.allocator
 }
+
+test "api: serializeToFile and parseFromFile round trip" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const path = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/out.yaml", .{tmp.sub_path});
+    defer testing.allocator.free(path);
+
+    var source = try yaml.parseFromSlice(testing.allocator, "name: yaml.zig\ncount: 3\n");
+    defer source.deinit();
+
+    try yaml.serializeToFile(testing.io, source.value, path);
+
+    var parsed = try yaml.parseFromFile(testing.allocator, testing.io, path);
+    defer parsed.deinit();
+
+    const map = parsed.value.asMapping().?;
+    try testing.expectEqualStrings("yaml.zig", map.get("name").?.asString().?);
+    try testing.expectEqual(@as(i64, 3), map.get("count").?.asInt().?);
+}

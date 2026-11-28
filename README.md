@@ -2,6 +2,8 @@
 
 A YAML 1.2.2 parser and serializer for Zig, designed following the patterns of the Zig standard library.
 
+Requires **Zig 0.17.1**.
+
 ## Status
 
 **✅ Parser & Serializer Complete - Production Ready**
@@ -38,7 +40,7 @@ The test suite is integrated into the CI/CD pipeline and runs on every commit an
 ### Recently Added ✨
 - ✅ **Serialization (stringify)** - Writing YAML from values
 - ✅ **File I/O Helpers** - `parseFromFile()` and `serializeToFile()` convenience functions
-- ✅ **Writer API Support** - `serializeToWriter()` and `serializeToWriterWithOptions()` for Zig 0.15.2 `std.Io.Writer`
+- ✅ **Writer API Support** - `serializeToWriter()` and `serializeToWriterWithOptions()` for `std.Io.Writer`
 
 ### Not Yet Implemented
 
@@ -48,7 +50,7 @@ The test suite is integrated into the CI/CD pipeline and runs on every commit an
 
 ## Installation
 
-### Using Zig Package Manager (Zig 0.15.2+)
+### Using Zig Package Manager (Zig 0.17.1)
 
 Add to your `build.zig.zon`:
 
@@ -64,13 +66,13 @@ const yaml = b.dependency("yaml", .{
     .optimize = optimize,
 });
 
-const app_moule = b.createModule(.{
+const app_module = b.createModule(.{
   ...
   .imports = &.{
-      .{ .name = "yaml", .module = yaml },
+      .{ .name = "yaml", .module = yaml.module("yaml") },
   },
   ...
-})
+});
 
 ```
 
@@ -82,10 +84,8 @@ const app_moule = b.createModule(.{
 const std = @import("std");
 const yaml = @import("yaml");
 
-pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer _ = gpa.deinit();
-    const allocator = gpa.allocator();
+pub fn main(init: std.process.Init) !void {
+    const allocator = init.gpa;
 
     const input =
         \\name: Alice
@@ -106,7 +106,7 @@ pub fn main() !void {
 ### Supported Value Types
 
 ```zig
-const value = parsed.value;
+const value = &parsed.value;
 
 // Check type
 if (value.isNull()) { ... }
@@ -138,35 +138,32 @@ if (value.asMapping()) |map| {
 const std = @import("std");
 const yaml = @import("yaml");
 
-pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer _ = gpa.deinit();
-    const allocator = gpa.allocator();
+pub fn main(init: std.process.Init) !void {
+    const allocator = init.gpa;
+    const io = init.io;
 
-    // Create a mapping
-    var map = yaml.Value.Mapping.init(allocator);
-    defer map.deinit();
+    // Create a mapping; value.deinit frees the keys and strings it owns
+    var value = yaml.Value.initMapping(allocator);
+    defer value.deinit(allocator);
+    const map = value.asMapping().?;
 
-    const name_key = try allocator.dupe(u8, "name");
-    const name_val = try allocator.dupe(u8, "Bob");
-    try map.put(name_key, yaml.Value{ .string = name_val });
-
-    const age_key = try allocator.dupe(u8, "age");
-    try map.put(age_key, yaml.Value{ .int = 25 });
-
-    var value = yaml.Value{ .mapping = map };
+    try map.put(try allocator.dupe(u8, "name"), try yaml.Value.fromString(allocator, "Bob"));
+    try map.put(try allocator.dupe(u8, "age"), yaml.Value.fromInt(25));
 
     // Serialize to stdout
-    try yaml.stringify(value, std.io.getStdOut().writer());
+    var stdout_buffer: [1024]u8 = undefined;
+    var stdout = std.Io.File.stdout().writer(io, &stdout_buffer);
+    try yaml.stringify(value, &stdout.interface);
+    try stdout.interface.flush();
 
     // Or serialize to file
-    try yaml.serializeToFile(value, "output.yaml");
+    try yaml.serializeToFile(io, value, "output.yaml");
 
-    // Or use the std.Io.Writer interface (Zig 0.15.2+)
+    // Or serialize to memory
     var w = std.Io.Writer.Allocating.init(allocator);
     defer w.deinit();
     try yaml.serializeToWriter(value, &w.writer);
-    const yaml_string = w.written();
+    std.debug.print("{s}", .{w.written()});
 }
 ```
 
@@ -174,11 +171,11 @@ pub fn main() !void {
 
 ```zig
 // Parse from file
-var parsed = try yaml.parseFromFile(allocator, "config.yaml");
+var parsed = try yaml.parseFromFile(allocator, io, "config.yaml");
 defer parsed.deinit();
 
 // Serialize to file
-try yaml.serializeToFile(parsed.value, "output.yaml");
+try yaml.serializeToFile(io, parsed.value, "output.yaml");
 ```
 
 ### YAML Syntax Examples
@@ -288,7 +285,7 @@ yaml.zig/
 - [x] Writer API support (`serializeToWriter`, `serializeToWriterWithOptions`)
 - [x] Comprehensive stringify tests (16 tests)
 - [x] Roundtrip parse-stringify verification
-- [x] Zig 0.15.2 `std.Io.Writer` compatibility
+- [x] `std.Io.Writer` compatibility
 
 ### Phase 4: Advanced Features (Next Priority)
 - [ ] Add comprehensive error messages with line/column info

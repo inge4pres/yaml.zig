@@ -14,30 +14,27 @@ pub const StringifyOptions = @import("stringify.zig").StringifyOptions;
 pub const stringifyWithOptions = @import("stringify.zig").stringifyWithOptions;
 
 /// Parse YAML from a file
-pub fn parseFromFile(allocator: Allocator, file_path: []const u8) !Parsed {
-    const file = try std.fs.cwd().openFile(file_path, .{});
-    defer file.close();
-
-    const content = try file.readToEndAlloc(allocator, std.math.maxInt(usize));
+pub fn parseFromFile(allocator: Allocator, io: std.Io, file_path: []const u8) !Parsed {
+    const content = try std.Io.Dir.cwd().readFileAlloc(io, file_path, allocator, .unlimited);
     defer allocator.free(content);
 
     return parseFromSlice(allocator, content);
 }
 
 /// Serialize Value to a file
-pub fn serializeToFile(value: Value, file_path: []const u8) !void {
-    const file = try std.fs.cwd().createFile(file_path, .{});
-    defer file.close();
-
-    try stringify(value, file.writer());
+pub fn serializeToFile(io: std.Io, value: Value, file_path: []const u8) !void {
+    try serializeToFileWithOptions(io, value, file_path, .{});
 }
 
 /// Serialize Value to a file with custom options
-pub fn serializeToFileWithOptions(value: Value, file_path: []const u8, options: StringifyOptions) !void {
-    const file = try std.fs.cwd().createFile(file_path, .{});
-    defer file.close();
+pub fn serializeToFileWithOptions(io: std.Io, value: Value, file_path: []const u8, options: StringifyOptions) !void {
+    const file = try std.Io.Dir.cwd().createFile(io, file_path, .{});
+    defer file.close(io);
 
-    try stringifyWithOptions(value, file.writer(), options);
+    var buffer: [4096]u8 = undefined;
+    var file_writer = file.writer(io, &buffer);
+    try stringifyWithOptions(value, &file_writer.interface, options);
+    try file_writer.interface.flush();
 }
 
 /// Serialize Value to a std.Io.Writer
@@ -52,6 +49,13 @@ pub fn serializeToWriterWithOptions(value: Value, writer: *std.Io.Writer, option
 }
 
 test {
+    // Zig skips unreferenced functions, so force the whole public API to compile under test.
+    std.testing.refAllDecls(@This());
+    std.testing.refAllDecls(Value);
+    std.testing.refAllDecls(Parser);
+    std.testing.refAllDecls(Parsed);
+    std.testing.refAllDecls(Scanner);
+
     // Import all test files
     _ = @import("parser.zig");
     _ = @import("scanner.zig");
