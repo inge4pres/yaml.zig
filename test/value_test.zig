@@ -113,3 +113,13 @@ test "value float precision" {
 
     float_val.deinit(testing.allocator);
 }
+
+test "value format" {
+    var parsed = try @import("yaml").parseFromSlice(testing.allocator, "items:\n  - 1\n  - two\n");
+    defer parsed.deinit();
+
+    const out = try std.fmt.allocPrint(testing.allocator, "{f}", .{parsed.value});
+    defer testing.allocator.free(out);
+
+    try testing.expectEqualStrings("{items: [1, \"two\"]}", out);
+}

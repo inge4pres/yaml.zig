@@ -48,7 +48,7 @@ The test suite is integrated into the CI/CD pipeline and runs on every commit an
 
 ## Installation
 
-### Using Zig Package Manager (Zig 0.15.2+)
+### Using Zig Package Manager (Zig 0.17.1+)
 
 Add to your `build.zig.zon`:
 
@@ -138,10 +138,9 @@ if (value.asMapping()) |map| {
 const std = @import("std");
 const yaml = @import("yaml");
 
-pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer _ = gpa.deinit();
-    const allocator = gpa.allocator();
+pub fn main(init: std.process.Init) !void {
+    const allocator = init.gpa;
+    const io = init.io;
 
     // Create a mapping
     var map = yaml.Value.Mapping.init(allocator);
@@ -160,7 +159,7 @@ pub fn main() !void {
     try yaml.stringify(value, std.io.getStdOut().writer());
 
     // Or serialize to file
-    try yaml.serializeToFile(value, "output.yaml");
+    try yaml.serializeToFile(io, value, "output.yaml");
 
     // Or use the std.Io.Writer interface (Zig 0.15.2+)
     var w = std.Io.Writer.Allocating.init(allocator);
@@ -174,11 +173,11 @@ pub fn main() !void {
 
 ```zig
 // Parse from file
-var parsed = try yaml.parseFromFile(allocator, "config.yaml");
+var parsed = try yaml.parseFromFile(allocator, io, "config.yaml");
 defer parsed.deinit();
 
 // Serialize to file
-try yaml.serializeToFile(parsed.value, "output.yaml");
+try yaml.serializeToFile(io, parsed.value, "output.yaml");
 ```
 
 ### YAML Syntax Examples

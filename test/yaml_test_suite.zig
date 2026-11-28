@@ -9,9 +9,9 @@ const TestResult = struct {
 
 pub fn main(init: std.process.Init) !void {
     const allocator = init.gpa;
+    const io = init.io;
 
-    const args = try init.minimal.args.toSlice(allocator);
-    defer allocator.free(args);
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
 
     if (args.len < 2) {
         std.debug.print("Usage: {s} <yaml-test-suite-directory>\n", .{args[0]});
@@ -21,7 +21,6 @@ pub fn main(init: std.process.Init) !void {
     const test_suite_dir = args[1];
 
     var results = std.ArrayList(TestResult).empty;
-    defer results.deinit(allocator);
     defer {
         for (results.items) |result| {
             allocator.free(result.name);
@@ -32,7 +31,7 @@ pub fn main(init: std.process.Init) !void {
         results.deinit(allocator);
     }
 
-    try runTestSuite(init.io, allocator, test_suite_dir, &results);
+    try runTestSuite(allocator, io, test_suite_dir, &results);
 
     // Print summary
     try printSummary(results.items);
@@ -48,7 +47,7 @@ pub fn main(init: std.process.Init) !void {
     }
 }
 
-fn runTestSuite(io: std.Io, allocator: std.mem.Allocator, suite_dir: []const u8, results: *std.ArrayList(TestResult)) !void {
+fn runTestSuite(allocator: std.mem.Allocator, io: std.Io, suite_dir: []const u8, results: *std.ArrayList(TestResult)) !void {
     var dir = try std.Io.Dir.cwd().openDir(io, suite_dir, .{ .iterate = true });
     defer dir.close(io);
 
@@ -58,11 +57,11 @@ fn runTestSuite(io: std.Io, allocator: std.mem.Allocator, suite_dir: []const u8,
 
         // Each test case is in a directory with a specific ID
         const test_id = entry.name;
-        try runSingleTest(io, allocator, dir, test_id, results);
+        try runSingleTest(allocator, io, dir, test_id, results);
     }
 }
 
-fn runSingleTest(io: std.Io, allocator: std.mem.Allocator, suite_dir: std.Io.Dir, test_id: []const u8, results: *std.ArrayList(TestResult)) !void {
+fn runSingleTest(allocator: std.mem.Allocator, io: std.Io, suite_dir: std.Io.Dir, test_id: []const u8, results: *std.ArrayList(TestResult)) !void {
     var test_dir = suite_dir.openDir(io, test_id, .{ .iterate = true }) catch |err| {
         const error_msg = try std.fmt.allocPrint(allocator, "Failed to open test directory: {}", .{err});
         try results.append(allocator, .{
@@ -83,7 +82,7 @@ fn runSingleTest(io: std.Io, allocator: std.mem.Allocator, suite_dir: std.Io.Dir
         while (try subdir_iter.next(io)) |entry| {
             if (entry.kind != .directory) continue;
             const subtest_id = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ test_id, entry.name });
-            try runSubTest(io, allocator, test_dir, entry.name, subtest_id, results);
+            try runSubTest(allocator, io, test_dir, entry.name, subtest_id, results);
         }
         return;
     };
@@ -91,10 +90,10 @@ fn runSingleTest(io: std.Io, allocator: std.mem.Allocator, suite_dir: std.Io.Dir
     // Single test case
     std.debug.print("Testing: {s}... ", .{test_id});
     const owned_test_id = try allocator.dupe(u8, test_id);
-    try runTestCase(io, allocator, test_dir, owned_test_id, results);
+    try runTestCase(allocator, io, test_dir, owned_test_id, results);
 }
 
-fn runSubTest(io: std.Io, allocator: std.mem.Allocator, parent_dir: std.Io.Dir, subdir_name: []const u8, full_test_id: []const u8, results: *std.ArrayList(TestResult)) !void {
+fn runSubTest(allocator: std.mem.Allocator, io: std.Io, parent_dir: std.Io.Dir, subdir_name: []const u8, full_test_id: []const u8, results: *std.ArrayList(TestResult)) !void {
     std.debug.print("Testing: {s}... ", .{full_test_id});
 
     var test_dir = parent_dir.openDir(io, subdir_name, .{}) catch |err| {
@@ -110,10 +109,10 @@ fn runSubTest(io: std.Io, allocator: std.mem.Allocator, parent_dir: std.Io.Dir, 
     defer test_dir.close(io);
 
     // full_test_id is already allocated by the caller, pass it directly
-    try runTestCase(io, allocator, test_dir, full_test_id, results);
+    try runTestCase(allocator, io, test_dir, full_test_id, results);
 }
 
-fn runTestCase(io: std.Io, allocator: std.mem.Allocator, test_dir: std.Io.Dir, test_id: []const u8, results: *std.ArrayList(TestResult)) !void {
+fn runTestCase(allocator: std.mem.Allocator, io: std.Io, test_dir: std.Io.Dir, test_id: []const u8, results: *std.ArrayList(TestResult)) !void {
     // Read test metadata from '====' file if it exists
     const in_yaml_path = "in.yaml";
     const error_path = "error";
@@ -125,7 +124,7 @@ fn runTestCase(io: std.Io, allocator: std.mem.Allocator, test_dir: std.Io.Dir, t
     };
 
     // Try to read the input YAML
-    const yaml_content = test_dir.readFileAlloc(io, in_yaml_path, allocator, std.Io.Limit.limited(1024 * 1024)) catch |err| {
+    const yaml_content = test_dir.readFileAlloc(io, in_yaml_path, allocator, .limited(1024 * 1024)) catch |err| {
         if (expects_error) {
             // If we expect an error and can't read the file, that might be intentional
             try results.append(allocator, .{

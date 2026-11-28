@@ -144,15 +144,7 @@ pub const Value = union(enum) {
     }
 
     // Format for debugging
-    pub fn format(
-        self: Value,
-        comptime fmt: []const u8,
-        options: std.fmt.FormatOptions,
-        writer: anytype,
-    ) !void {
-        _ = fmt;
-        _ = options;
-
+    pub fn format(self: Value, writer: *std.Io.Writer) std.Io.Writer.Error!void {
         switch (self) {
             .null => try writer.writeAll("null"),
             .bool => |b| try writer.print("{}", .{b}),
@@ -163,7 +155,7 @@ pub const Value = union(enum) {
                 try writer.writeAll("[");
                 for (seq.items, 0..) |item, i| {
                     if (i > 0) try writer.writeAll(", ");
-                    try item.format("", .{}, writer);
+                    try item.format(writer);
                 }
                 try writer.writeAll("]");
             },
@@ -175,7 +167,7 @@ pub const Value = union(enum) {
                     if (!first) try writer.writeAll(", ");
                     first = false;
                     try writer.print("{s}: ", .{entry.key_ptr.*});
-                    try entry.value_ptr.format("", .{}, writer);
+                    try entry.value_ptr.format(writer);
                 }
                 try writer.writeAll("}");
             },

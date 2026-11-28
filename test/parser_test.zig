@@ -209,3 +209,20 @@ test "parse with document markers" {
     try testing.expect(map != null);
     try testing.expectEqual(@as(usize, 1), map.?.count());
 }
+
+test "parse quoted scalars as strings" {
+    const input =
+        \\double: "200"
+        \\single: 'true'
+        \\tagged: !!int "7"
+        \\plain: 200
+    ;
+    var parsed = try parseFromSlice(testing.allocator, input);
+    defer parsed.deinit();
+
+    const map = parsed.value.asMapping().?;
+    try testing.expectEqualStrings("200", map.get("double").?.asString().?);
+    try testing.expectEqualStrings("true", map.get("single").?.asString().?);
+    try testing.expectEqual(@as(i64, 7), map.get("tagged").?.asInt().?);
+    try testing.expectEqual(@as(i64, 200), map.get("plain").?.asInt().?);
+}
