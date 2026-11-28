@@ -237,12 +237,7 @@ pub const Parser = struct {
             return try self.parseScalar(first_key);
         }
 
-        const first_val_token = try self.nextToken();
-        if (first_val_token == null) {
-            return ParseError.UnexpectedEndOfStream;
-        }
-
-        const first_value = try self.parseValue(first_val_token.?);
+        const first_value = try self.parseMappingValue(mapping_indent);
         try map.put(first_key_str, first_value);
 
         // Continue parsing remaining pairs
@@ -276,17 +271,27 @@ pub const Parser = struct {
                 break;
             }
 
-            const val_token = try self.nextToken();
-            if (val_token == null) {
-                self.allocator.free(key_str);
-                break;
-            }
-
-            const value_val = try self.parseValue(val_token.?);
+            const value_val = try self.parseMappingValue(key_scalar.indent);
             try map.put(key_str, value_val);
         }
 
         return val;
+    }
+
+    /// An inline value starts at a later column than its key, so a scalar at or left of the key's
+    /// column is the next key and this value is empty, as is one cut off by the end of the document.
+    fn parseMappingValue(self: *Parser, key_indent: usize) !Value {
+        const token = try self.nextToken() orelse return .{ .null = {} };
+        const empty = switch (token) {
+            .stream_end, .document_end => true,
+            .scalar => |s| s.indent <= key_indent,
+            else => false,
+        };
+        if (empty) {
+            self.peeked_token = token;
+            return .{ .null = {} };
+        }
+        return self.parseValue(token);
     }
 
     fn parseFlowMapping(self: *Parser) !Value {

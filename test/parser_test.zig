@@ -226,3 +226,27 @@ test "parse quoted scalars as strings" {
     try testing.expectEqual(@as(i64, 7), map.get("tagged").?.asInt().?);
     try testing.expectEqual(@as(i64, 200), map.get("plain").?.asInt().?);
 }
+
+test "parse an empty mapping value followed by a less-indented key" {
+    var parsed = try parseFromSlice(testing.allocator,
+        \\exporters:
+        \\  logging:
+        \\service:
+        \\  pipelines: x
+        \\
+    );
+    defer parsed.deinit();
+
+    const root = parsed.value.mapping;
+    try testing.expectEqual(2, root.count());
+    try testing.expect(root.get("exporters").?.mapping.get("logging").?.isNull());
+    try testing.expectEqualStrings("x", root.get("service").?.mapping.get("pipelines").?.asString().?);
+}
+
+test "parse an empty mapping value at the end of the document" {
+    var parsed = try parseFromSlice(testing.allocator, "a: 1\nb:\n");
+    defer parsed.deinit();
+
+    try testing.expectEqual(2, parsed.value.mapping.count());
+    try testing.expect(parsed.value.mapping.get("b").?.isNull());
+}
