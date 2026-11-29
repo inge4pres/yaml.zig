@@ -10,13 +10,13 @@ Requires **Zig 0.17.1**.
 
 The YAML parser and serializer are both fully functional and pass all tests. You can both read and write YAML files.
 
-**Test Coverage:** 109/109 tests passing (100%) - Zero memory leaks
+**Test Coverage:** 118/118 tests passing (100%) - Zero memory leaks
 
 ### YAML Test Suite Compliance
 
 This library is tested against the [official YAML Test Suite](https://github.com/yaml/yaml-test-suite), which contains hundreds of test cases covering YAML 1.2.2 specification compliance.
 
-**Current Results:** 259/435 tests passing (59.5%)
+**Current Results:** 277/435 tests passing (63.7%)
 
 The test suite is integrated into the CI/CD pipeline and runs on every commit and pull request.
 

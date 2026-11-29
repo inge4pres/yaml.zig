@@ -77,7 +77,7 @@ pub const Parser = struct {
             }
         }
 
-        if (token == null or token.? == .stream_end) {
+        if (token == null or token.? == .stream_end or token.? == .document_end) {
             return .{ .null = {} };
         }
 
@@ -169,6 +169,24 @@ pub const Parser = struct {
             }
 
             const item = try self.parseValue(token.?);
+
+            // `[key: value]` holds a single pair mapping.
+            const scanned_fresh = self.peeked_token == null;
+            const next = try self.peekToken();
+            if (next != null and next.? == .value) {
+                // The implicit key of a flow pair must share its line with the ':'.
+                if (scanned_fresh and self.scanner.line_break_before) return ParseError.InvalidSyntax;
+                self.peeked_token = null;
+                const key_str = if (item.asString()) |s|
+                    try self.allocator.dupe(u8, s)
+                else
+                    return ParseError.InvalidSyntax;
+                var pair = Value.initMapping(self.allocator);
+                try pair.asMapping().?.put(key_str, try self.parseFlowPairValue());
+                try seq.append(self.allocator, pair);
+                continue;
+            }
+
             try seq.append(self.allocator, item);
         }
 
@@ -330,17 +348,22 @@ pub const Parser = struct {
                 return ParseError.UnexpectedToken;
             }
 
-            // Get the value
-            const val_token = try self.nextToken();
-            if (val_token == null) {
-                return ParseError.UnexpectedEndOfStream;
-            }
-
-            const value_val = try self.parseValue(val_token.?);
-            try map.put(key_str, value_val);
+            try map.put(key_str, try self.parseFlowPairValue());
         }
 
         return val;
+    }
+
+    /// The value after a flow ':' is empty when the entry or collection ends right away.
+    fn parseFlowPairValue(self: *Parser) !Value {
+        const token = try self.nextToken() orelse return ParseError.UnexpectedEndOfStream;
+        switch (token) {
+            .flow_entry, .flow_mapping_end, .flow_sequence_end => {
+                self.peeked_token = token;
+                return .{ .null = {} };
+            },
+            else => return self.parseValue(token),
+        }
     }
 
     fn parseAnchoredNode(self: *Parser, anchor: []const u8) !Value {

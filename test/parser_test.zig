@@ -250,3 +250,53 @@ test "parse an empty mapping value at the end of the document" {
     try testing.expectEqual(2, parsed.value.mapping.count());
     try testing.expect(parsed.value.mapping.get("b").?.isNull());
 }
+
+test "parse a document holding only markers as null" {
+    for ([_][]const u8{ "...\n", "# comment\n...\n", "---\n...\n" }) |input| {
+        var parsed = try parseFromSlice(testing.allocator, input);
+        defer parsed.deinit();
+        try testing.expect(parsed.value.isNull());
+    }
+}
+
+test "parse a flow mapping value adjacent to a quoted key" {
+    var parsed = try parseFromSlice(testing.allocator,
+        \\[ { "a":b }, { 'c'::d }, { "e" # comment
+        \\  :f } ]
+    );
+    defer parsed.deinit();
+
+    const seq = parsed.value.sequence.items;
+    try testing.expectEqualStrings("b", seq[0].mapping.get("a").?.asString().?);
+    try testing.expectEqualStrings(":d", seq[1].mapping.get("c").?.asString().?);
+    try testing.expectEqualStrings("f", seq[2].mapping.get("e").?.asString().?);
+}
+
+test "parse empty flow mapping values" {
+    var parsed = try parseFromSlice(testing.allocator, "{ a: , b: 1, c: }");
+    defer parsed.deinit();
+
+    const map = parsed.value.mapping;
+    try testing.expectEqual(3, map.count());
+    try testing.expect(map.get("a").?.isNull());
+    try testing.expectEqual(@as(i64, 1), map.get("b").?.asInt().?);
+    try testing.expect(map.get("c").?.isNull());
+}
+
+test "parse single pair mappings in a flow sequence" {
+    var parsed = try parseFromSlice(testing.allocator, "[a: 1, \"b\" : c, d: , e]");
+    defer parsed.deinit();
+
+    const seq = parsed.value.sequence.items;
+    try testing.expectEqual(4, seq.len);
+    try testing.expectEqual(@as(i64, 1), seq[0].mapping.get("a").?.asInt().?);
+    try testing.expectEqualStrings("c", seq[1].mapping.get("b").?.asString().?);
+    try testing.expect(seq[2].mapping.get("d").?.isNull());
+    try testing.expectEqualStrings("e", seq[3].asString().?);
+}
+
+test "reject a flow sequence pair whose key and colon are on different lines" {
+    for ([_][]const u8{ "[ key\n  : value ]", "[ \"key\"\n  :value ]" }) |input| {
+        try testing.expectError(error.InvalidSyntax, parseFromSlice(testing.allocator, input));
+    }
+}

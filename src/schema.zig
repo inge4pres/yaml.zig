@@ -117,6 +117,8 @@ fn isFloat(value: []const u8) bool {
     // Check for regular float pattern
     var has_dot = false;
     var has_e = false;
+    var mantissa_digits = false;
+    var exponent_digits = false;
     var idx: usize = 0;
 
     if (value[0] == '-' or value[0] == '+') {
@@ -124,23 +126,23 @@ fn isFloat(value: []const u8) bool {
         if (value.len == 1) return false;
     }
 
-    for (value[idx..]) |c| {
+    for (value[idx..], idx..) |c, i| {
         if (c == '.') {
             if (has_dot or has_e) return false;
             has_dot = true;
         } else if (c == 'e' or c == 'E') {
-            if (has_e) return false;
+            if (has_e or !mantissa_digits) return false;
             has_e = true;
-            // After 'e', we can have +/- followed by digits
         } else if (c == '+' or c == '-') {
-            // Only valid after 'e'
-            if (!has_e) return false;
-        } else if (!std.ascii.isDigit(c) and c != '_') {
+            if (value[i - 1] != 'e' and value[i - 1] != 'E') return false;
+        } else if (std.ascii.isDigit(c)) {
+            if (has_e) exponent_digits = true else mantissa_digits = true;
+        } else if (c != '_') {
             return false;
         }
     }
 
-    return has_dot or has_e;
+    return mantissa_digits and (has_dot or has_e) and (!has_e or exponent_digits);
 }
 
 fn parseBool(value: []const u8) !Value {
@@ -313,6 +315,13 @@ test "resolve string values" {
         var val = try resolveScalar(testing.allocator, "not_a_number", null);
         defer val.deinit(testing.allocator);
         try testing.expectEqualStrings("not_a_number", val.asString().?);
+    }
+
+    // Float-like characters without digits are not floats.
+    for ([_][]const u8{ "e", "E", ".", "-.", "1e", "e5", ".e1", "1e+" }) |s| {
+        var val = try resolveScalar(testing.allocator, s, null);
+        defer val.deinit(testing.allocator);
+        try testing.expectEqualStrings(s, val.asString().?);
     }
 }
 

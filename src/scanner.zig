@@ -60,6 +60,10 @@ pub const Scanner = struct {
     flow_level: usize,
     tokens: std.ArrayList(Token),
     done: bool,
+    // A quoted scalar or closed flow collection lets a flow ':' follow with no space.
+    after_json_node: bool,
+    // Whether a line break separates the last scanned token from the one before it.
+    line_break_before: bool,
 
     pub fn init(allocator: Allocator, input: []const u8) !Scanner {
         var scanner = Scanner{
@@ -72,6 +76,8 @@ pub const Scanner = struct {
             .flow_level = 0,
             .tokens = std.ArrayList(Token).empty,
             .done = false,
+            .after_json_node = false,
+            .line_break_before = false,
         };
         try scanner.indent_stack.append(allocator, 0);
         return scanner;
@@ -91,15 +97,22 @@ pub const Scanner = struct {
             return null;
         }
 
-        // Skip whitespace and comments
+        const line_before = self.line;
         self.skipWhitespaceAndComments();
+        self.line_break_before = self.line != line_before;
 
         if (self.pos >= self.input.len) {
             self.done = true;
             return .stream_end;
         }
 
-        return try self.scanNext();
+        const token = try self.scanNext();
+        self.after_json_node = switch (token) {
+            .scalar => |s| s.style == .single_quoted or s.style == .double_quoted,
+            .flow_sequence_end, .flow_mapping_end => true,
+            else => false,
+        };
+        return token;
     }
 
     fn scanNext(self: *Scanner) !Token {
@@ -164,7 +177,7 @@ pub const Scanner = struct {
                 }
             },
             ':' => {
-                if (self.isWhitespaceOrEnd(self.pos + 1)) {
+                if (self.isWhitespaceOrEnd(self.pos + 1) or (self.flow_level > 0 and self.after_json_node)) {
                     self.advance();
                     return .value;
                 }
@@ -213,6 +226,9 @@ pub const Scanner = struct {
 
     fn scanPlain(self: *Scanner, indent: usize) !Token.Scalar {
         const start = self.pos;
+        var end = self.pos;
+        var end_line = self.line;
+        var end_column = self.column;
 
         while (self.pos < self.input.len) {
             const c = self.input[self.pos];
@@ -240,9 +256,18 @@ pub const Scanner = struct {
             }
 
             self.advance();
+            if (!self.isWhitespace(c)) {
+                end = self.pos;
+                end_line = self.line;
+                end_column = self.column;
+            }
         }
 
-        const value = std.mem.trim(u8, self.input[start..self.pos], " \t");
+        // Leave trailing whitespace to the next scan so a line break after the scalar stays visible.
+        self.pos = end;
+        self.line = end_line;
+        self.column = end_column;
+        const value = self.input[start..end];
 
         return .{
             .value = value,
