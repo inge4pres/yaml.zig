@@ -33,18 +33,22 @@ pub const Parser = struct {
     scanner: Scanner,
     allocator: Allocator,
     anchors: std.StringHashMap(Value),
-    current_tag: ?[]const u8,
-    peeked_token: ?Token,
-    in_flow_context: bool,
+    peeked: ?Lookahead,
+    // Where the token nextToken returned last starts.
+    pos: Position,
+
+    const Position = struct { line: usize, column: usize, after_tab: bool = false };
+    const Lookahead = struct { token: Token, pos: Position };
+    const Properties = struct { anchor: ?[]const u8 = null, tag: ?[]const u8 = null };
+    const Pair = struct { key: Value, value: Value };
 
     pub fn init(allocator: Allocator, input: []const u8) !Parser {
         return Parser{
             .scanner = try Scanner.init(allocator, input),
             .allocator = allocator,
             .anchors = std.StringHashMap(Value).init(allocator),
-            .current_tag = null,
-            .peeked_token = null,
-            .in_flow_context = false,
+            .peeked = null,
+            .pos = .{ .line = 1, .column = 0 },
         };
     }
 
@@ -53,304 +57,315 @@ pub const Parser = struct {
         self.anchors.deinit();
     }
 
+    fn scannedPos(self: *Parser) Position {
+        return .{
+            .line = self.scanner.token_line,
+            .column = self.scanner.token_column,
+            .after_tab = self.scanner.token_after_tab,
+        };
+    }
+
     fn nextToken(self: *Parser) !?Token {
-        if (self.peeked_token) |token| {
-            self.peeked_token = null;
-            return token;
+        if (self.peeked) |p| {
+            self.peeked = null;
+            self.pos = p.pos;
+            return p.token;
         }
-        return try self.scanner.next();
+        const token = try self.scanner.next();
+        self.pos = self.scannedPos();
+        return token;
     }
 
     fn peekToken(self: *Parser) !?Token {
-        if (self.peeked_token == null) {
-            self.peeked_token = try self.scanner.next();
+        if (self.peeked == null) {
+            const token = try self.scanner.next() orelse return null;
+            self.peeked = .{ .token = token, .pos = self.scannedPos() };
         }
-        return self.peeked_token;
+        return self.peeked.?.token;
+    }
+
+    /// Puts back the token nextToken returned last; the buffer holds a single token.
+    fn pushBack(self: *Parser, token: Token) void {
+        self.peeked = .{ .token = token, .pos = self.pos };
+    }
+
+    fn peekIsAt(self: *Parser, tag: std.meta.Tag(Token), column: usize) !bool {
+        const next = try self.peekToken() orelse return false;
+        return std.meta.activeTag(next) == tag and self.peeked.?.pos.column == column;
     }
 
     pub fn parseDocument(self: *Parser) !Value {
-        // Skip document start marker if present
-        var token = try self.nextToken();
-        if (token) |t| {
-            if (t == .document_start) {
-                token = try self.nextToken();
-            }
-        }
-
-        if (token == null or token.? == .stream_end or token.? == .document_end) {
-            return .{ .null = {} };
-        }
-
-        return try self.parseValue(token.?);
+        const token = try self.nextToken() orelse return .{ .null = {} };
+        if (token != .document_start) self.pushBack(token);
+        return self.parseBlockNode(null, false);
     }
 
+    /// Parses the block node owned by the indicator or key at column `parent` (null at the document
+    /// root). The node is empty when the next token belongs to an enclosing collection. A mapping
+    /// value may be a sequence at its key's own column (`seq_at_parent`).
+    fn parseBlockNode(self: *Parser, parent: ?usize, seq_at_parent: bool) ParseError!Value {
+        const owner_line = self.pos.line;
+        const first = try self.nextToken() orelse return .{ .null = {} };
+        const start = self.pos;
+        var props: Properties = .{};
+        const token = try self.readProperties(first, &props);
+
+        if (self.endsBlockNode(token, parent, seq_at_parent)) {
+            self.pushBack(token);
+            return self.finishNode(props.anchor, try schema.resolveScalar(self.allocator, "", props.tag));
+        }
+
+        const key_line = self.pos.line;
+        const starts_mapping = switch (token) {
+            .key, .value => true,
+            .scalar, .alias => try self.valueFollowsOnLine(key_line),
+            else => false,
+        };
+        // A compact collection on its indicator's line is indented by spaces only.
+        if ((starts_mapping or token == .block_entry) and parent != null and start.line == owner_line and start.after_tab) {
+            return ParseError.InvalidSyntax;
+        }
+        if (token == .block_entry) return self.finishNode(props.anchor, try self.parseBlockSequence(self.pos.column));
+
+        // Properties on the first key's line belong to that key, earlier ones to the mapping.
+        const on_key_line = start.line == key_line;
+        const key_props: Properties = if (on_key_line) props else .{};
+        const mapping_anchor = if (on_key_line) null else props.anchor;
+        const column = if (on_key_line) start.column else self.pos.column;
+
+        if (starts_mapping) {
+            const key = try self.parseBlockKey(column, token, key_props);
+            return self.finishNode(mapping_anchor, try self.parseBlockMapping(column, key, token == .key, key_line));
+        }
+        if (token == .scalar) return self.finishNode(props.anchor, try self.parseScalar(token.scalar, props.tag));
+
+        // A flow collection is a key when a ':' follows it on its line.
+        const node = try self.parseValue(token);
+        if (!try self.valueFollowsOnLine(key_line)) return self.finishNode(props.anchor, node);
+        const key = try self.finishNode(key_props.anchor, node);
+        return self.finishNode(mapping_anchor, try self.parseBlockMapping(column, key, false, key_line));
+    }
+
+    /// Consumes the anchor and tag in front of a node and returns the token after them.
+    fn readProperties(self: *Parser, first: Token, props: *Properties) !Token {
+        var token = first;
+        while (true) {
+            switch (token) {
+                .anchor => |a| props.anchor = a,
+                .tag => |t| props.tag = t,
+                else => return token,
+            }
+            token = try self.nextToken() orelse return ParseError.UnexpectedEndOfStream;
+        }
+    }
+
+    /// Whether `token` cannot start the node owned by column `parent`: the document is over, or the
+    /// token sits at or left of that column and so belongs to an enclosing collection.
+    fn endsBlockNode(self: *Parser, token: Token, parent: ?usize, seq_at_parent: bool) bool {
+        switch (token) {
+            .stream_end, .document_start, .document_end => return true,
+            else => {},
+        }
+        const p = parent orelse return false;
+        if (token == .block_entry and seq_at_parent) return self.pos.column < p;
+        return self.pos.column <= p;
+    }
+
+    /// An implicit key has its ':' on its own line.
+    fn valueFollowsOnLine(self: *Parser, line: usize) !bool {
+        const next = try self.peekToken() orelse return false;
+        return next == .value and self.peeked.?.pos.line == line;
+    }
+
+    fn finishNode(self: *Parser, anchor: ?[]const u8, value: Value) !Value {
+        if (anchor) |a| try self.anchors.put(try self.allocator.dupe(u8, a), value);
+        return value;
+    }
+
+    fn parseBlockSequence(self: *Parser, column: usize) !Value {
+        var val = Value.initSequence(self.allocator);
+        const seq = val.asSequence().?;
+        while (true) {
+            try seq.append(self.allocator, try self.parseBlockNode(column, false));
+            if (!try self.peekIsAt(.block_entry, column)) break;
+            _ = try self.nextToken();
+        }
+        return val;
+    }
+
+    /// Parses the block mapping at `column` whose first key, starting on `first_key_line`, is parsed.
+    /// Later entries start at the same column, optionally with properties that belong to their key.
+    fn parseBlockMapping(self: *Parser, column: usize, first_key: Value, first_explicit: bool, first_key_line: usize) !Value {
+        var val = Value.initMapping(self.allocator);
+        const map = val.asMapping().?;
+        var key = first_key;
+        var explicit = first_explicit;
+        var key_line = first_key_line;
+        while (true) {
+            try map.put(key, try self.parseBlockEntryValue(column, explicit, key_line));
+
+            const next = try self.peekToken() orelse break;
+            if (self.peeked.?.pos.column != column) break;
+            switch (next) {
+                .scalar, .alias, .key, .value, .anchor, .tag, .flow_sequence_start, .flow_mapping_start => {},
+                else => break,
+            }
+            _ = try self.nextToken();
+            var props: Properties = .{};
+            const token = try self.readProperties(next, &props);
+            key_line = self.pos.line;
+            explicit = token == .key;
+            key = try self.parseBlockKey(column, token, props);
+        }
+        return val;
+    }
+
+    /// Parses the key of a block mapping entry from its first token: an implicit key, `? key`, or an
+    /// empty key before a ':'.
+    fn parseBlockKey(self: *Parser, column: usize, token: Token, props: Properties) !Value {
+        const key = switch (token) {
+            .key => try self.parseBlockNode(column, true),
+            .value => blk: {
+                self.pushBack(token);
+                break :blk try schema.resolveScalar(self.allocator, "", props.tag);
+            },
+            .scalar => |s| try self.parseScalar(s, props.tag),
+            else => try self.parseValue(token),
+        };
+        return self.finishNode(props.anchor, key);
+    }
+
+    /// Parses the value after a block mapping key: `: value` at the mapping's column for an explicit
+    /// key, which may also go without one, or on the key's line for an implicit key.
+    fn parseBlockEntryValue(self: *Parser, column: usize, explicit: bool, key_line: usize) !Value {
+        const next = try self.peekToken();
+        const at = if (next != null) self.peeked.?.pos else self.pos;
+        const has_value = next != null and next.? == .value and
+            (if (explicit) at.column == column else at.line == key_line);
+        if (!has_value) {
+            if (!explicit) return ParseError.InvalidSyntax;
+            return .{ .null = {} };
+        }
+        _ = try self.nextToken();
+        return self.parseBlockNode(column, true);
+    }
+
+    /// Parses a flow node, or an alias or flow collection in block context.
     fn parseValue(self: *Parser, token: Token) ParseError!Value {
         return switch (token) {
-            .scalar => |s| {
-                if (self.in_flow_context) {
-                    return try self.parseScalar(s);
-                } else {
-                    return try self.parseBlockMappingFromScalar(s);
-                }
-            },
+            .scalar => |s| try self.parseScalar(s, null),
             .alias => |a| try self.resolveAlias(a),
-            .anchor => |a| try self.parseAnchoredNode(a),
-            .tag => |t| try self.parseTaggedNode(t),
-            .block_entry => try self.parseBlockSequence(),
+            .anchor, .tag => try self.parseFlowNodeWithProperties(token),
             .flow_sequence_start => try self.parseFlowSequence(),
             .flow_mapping_start => try self.parseFlowMapping(),
-            .key => try self.parseBlockMapping(),
-            else => return ParseError.UnexpectedToken,
+            else => ParseError.UnexpectedToken,
         };
     }
 
-    fn parseScalar(self: *Parser, scalar: Token.Scalar) !Value {
+    fn parseScalar(self: *Parser, scalar: Token.Scalar, tag: ?[]const u8) !Value {
         // YAML 1.2 resolves only plain scalars implicitly: an untagged quoted or block scalar is a string.
-        const tag: ?[]const u8 = self.current_tag orelse if (scalar.style == .plain) null else "!!str";
-        const val = try schema.resolveScalar(self.allocator, scalar.value, tag);
-        self.current_tag = null;
-        return val;
+        const resolved_tag: ?[]const u8 = tag orelse if (scalar.style == .plain) null else "!!str";
+        return schema.resolveScalar(self.allocator, scalar.value, resolved_tag);
     }
 
-    fn parseBlockSequence(self: *Parser) !Value {
-        var val = Value.initSequence(self.allocator);
-        var seq = val.asSequence().?;
-
-        while (true) {
-            // We already saw a block_entry token
-            var item_token = try self.nextToken();
-
-            if (item_token == null or item_token.? == .stream_end) {
-                break;
-            }
-
-            if (item_token.? == .block_entry) {
-                // Nested entry, get the actual value
-                item_token = try self.nextToken();
-                if (item_token == null) break;
-            }
-
-            const item = try self.parseValue(item_token.?);
-            try seq.append(self.allocator, item);
-
-            // Check if there's another entry
-            const peek = try self.peekToken();
-            if (peek == null or peek.? != .block_entry) {
-                // No more entries, we're done
-                break;
-            }
-            // Continue loop - next iteration will consume the block_entry
-        }
-
-        return val;
+    /// A flow node after properties is empty when its entry ends right away.
+    fn parseFlowNodeWithProperties(self: *Parser, first: Token) !Value {
+        var props: Properties = .{};
+        const token = try self.readProperties(first, &props);
+        return self.finishNode(props.anchor, switch (token) {
+            .flow_entry, .flow_sequence_end, .flow_mapping_end, .value => blk: {
+                self.pushBack(token);
+                break :blk try schema.resolveScalar(self.allocator, "", props.tag);
+            },
+            .scalar => |s| try self.parseScalar(s, props.tag),
+            else => try self.parseValue(token),
+        });
     }
 
     fn parseFlowSequence(self: *Parser) !Value {
-        const was_in_flow = self.in_flow_context;
-        self.in_flow_context = true;
-        defer self.in_flow_context = was_in_flow;
-
         var val = Value.initSequence(self.allocator);
-        var seq = val.asSequence().?;
+        const seq = val.asSequence().?;
 
         while (true) {
-            const token = try self.nextToken();
-
-            if (token == null or token.? == .stream_end) {
-                return ParseError.UnexpectedEndOfStream;
+            const token = try self.nextToken() orelse return ParseError.UnexpectedEndOfStream;
+            switch (token) {
+                .stream_end => return ParseError.UnexpectedEndOfStream,
+                .flow_sequence_end => break,
+                .flow_entry => continue,
+                // `[: value]` and `[? key: value]` hold a single pair mapping.
+                .key, .value => try seq.append(self.allocator, try self.singlePairMapping(try self.parseFlowPair(token))),
+                else => {
+                    const key_line = self.pos.line;
+                    const item = try self.parseValue(token);
+                    const next = try self.peekToken();
+                    if (next != null and next.? == .value) {
+                        // So does `[key: value]`, whose implicit key must share its line with the ':'.
+                        if (self.peeked.?.pos.line != key_line) return ParseError.InvalidSyntax;
+                        try seq.append(self.allocator, try self.singlePairMapping(try self.finishFlowPair(item)));
+                    } else {
+                        try seq.append(self.allocator, item);
+                    }
+                },
             }
-
-            if (token.? == .flow_sequence_end) {
-                break;
-            }
-
-            if (token.? == .flow_entry) {
-                continue; // Skip commas
-            }
-
-            const item = try self.parseValue(token.?);
-
-            // `[key: value]` holds a single pair mapping.
-            const scanned_fresh = self.peeked_token == null;
-            const next = try self.peekToken();
-            if (next != null and next.? == .value) {
-                // The implicit key of a flow pair must share its line with the ':'.
-                if (scanned_fresh and self.scanner.line_break_before) return ParseError.InvalidSyntax;
-                self.peeked_token = null;
-                const key_str = if (item.asString()) |s|
-                    try self.allocator.dupe(u8, s)
-                else
-                    return ParseError.InvalidSyntax;
-                var pair = Value.initMapping(self.allocator);
-                try pair.asMapping().?.put(key_str, try self.parseFlowPairValue());
-                try seq.append(self.allocator, pair);
-                continue;
-            }
-
-            try seq.append(self.allocator, item);
+            try self.expectFlowEntryEnd(.flow_sequence_end);
         }
 
         return val;
-    }
-
-    fn parseBlockMapping(self: *Parser) !Value {
-        var val = Value.initMapping(self.allocator);
-        var map = val.asMapping().?;
-
-        while (true) {
-            // We saw a key indicator, get the key
-            const key_token = try self.nextToken();
-            if (key_token == null or key_token.? == .stream_end) {
-                break;
-            }
-
-            // Get the key
-            const key_val = try self.parseValue(key_token.?);
-            const key_str = if (key_val.asString()) |s|
-                try self.allocator.dupe(u8, s)
-            else
-                return ParseError.InvalidSyntax;
-
-            // Expect value indicator
-            const value_indicator = try self.nextToken();
-            if (value_indicator == null or value_indicator.? != .value) {
-                return ParseError.UnexpectedToken;
-            }
-
-            // Get the value
-            const val_token = try self.nextToken();
-            if (val_token == null) {
-                return ParseError.UnexpectedEndOfStream;
-            }
-
-            const value_val = try self.parseValue(val_token.?);
-            try map.put(key_str, value_val);
-
-            // Check for another key
-            const peek = try self.nextToken();
-            if (peek == null or peek.? != .key) {
-                break;
-            }
-        }
-
-        return val;
-    }
-
-    fn parseBlockMappingFromScalar(self: *Parser, first_key: Token.Scalar) !Value {
-        var val = Value.initMapping(self.allocator);
-        var map = val.asMapping().?;
-
-        // Track the indentation level of this mapping
-        const mapping_indent = first_key.indent;
-
-        // First key-value pair
-        const first_key_str = try self.allocator.dupe(u8, first_key.value);
-
-        const value_indicator = try self.nextToken();
-        if (value_indicator == null or value_indicator.? != .value) {
-            // Not a mapping, push back the token and return the scalar
-            self.peeked_token = value_indicator;
-            self.allocator.free(first_key_str);
-            val.deinit(self.allocator);
-            return try self.parseScalar(first_key);
-        }
-
-        const first_value = try self.parseMappingValue(mapping_indent);
-        try map.put(first_key_str, first_value);
-
-        // Continue parsing remaining pairs
-        while (true) {
-            const key_token = try self.nextToken();
-            if (key_token == null or key_token.? == .stream_end or key_token.? == .document_end) {
-                break;
-            }
-
-            if (key_token.? != .scalar) {
-                // End of mapping, push back this token
-                self.peeked_token = key_token;
-                break;
-            }
-
-            // Check if this key is at the same indentation level as the mapping
-            const key_scalar = key_token.?.scalar;
-            if (key_scalar.indent < mapping_indent) {
-                // This key is at a shallower indentation - we've left this mapping
-                self.peeked_token = key_token;
-                break;
-            }
-
-            const key_str = try self.allocator.dupe(u8, key_scalar.value);
-
-            // Check for value indicator
-            const val_indicator = try self.nextToken();
-            if (val_indicator == null or val_indicator.? != .value) {
-                self.allocator.free(key_str);
-                self.peeked_token = val_indicator;
-                break;
-            }
-
-            const value_val = try self.parseMappingValue(key_scalar.indent);
-            try map.put(key_str, value_val);
-        }
-
-        return val;
-    }
-
-    /// An inline value starts at a later column than its key, so a scalar at or left of the key's
-    /// column is the next key and this value is empty, as is one cut off by the end of the document.
-    fn parseMappingValue(self: *Parser, key_indent: usize) !Value {
-        const token = try self.nextToken() orelse return .{ .null = {} };
-        const empty = switch (token) {
-            .stream_end, .document_end => true,
-            .scalar => |s| s.indent <= key_indent,
-            else => false,
-        };
-        if (empty) {
-            self.peeked_token = token;
-            return .{ .null = {} };
-        }
-        return self.parseValue(token);
     }
 
     fn parseFlowMapping(self: *Parser) !Value {
-        const was_in_flow = self.in_flow_context;
-        self.in_flow_context = true;
-        defer self.in_flow_context = was_in_flow;
-
         var val = Value.initMapping(self.allocator);
-        var map = val.asMapping().?;
+        const map = val.asMapping().?;
 
         while (true) {
-            const key_token = try self.nextToken();
-
-            if (key_token == null or key_token.? == .stream_end) {
-                return ParseError.UnexpectedEndOfStream;
+            const token = try self.nextToken() orelse return ParseError.UnexpectedEndOfStream;
+            switch (token) {
+                .stream_end => return ParseError.UnexpectedEndOfStream,
+                .flow_mapping_end => break,
+                .flow_entry => continue,
+                else => {
+                    const pair = try self.parseFlowPair(token);
+                    try map.put(pair.key, pair.value);
+                    try self.expectFlowEntryEnd(.flow_mapping_end);
+                },
             }
-
-            if (key_token.? == .flow_mapping_end) {
-                break;
-            }
-
-            if (key_token.? == .flow_entry) {
-                continue; // Skip commas
-            }
-
-            // Get the key
-            const key_val = try self.parseValue(key_token.?);
-            const key_str = if (key_val.asString()) |s|
-                try self.allocator.dupe(u8, s)
-            else
-                return ParseError.InvalidSyntax;
-
-            // Expect value indicator
-            const value_indicator = try self.nextToken();
-            if (value_indicator == null or value_indicator.? != .value) {
-                return ParseError.UnexpectedToken;
-            }
-
-            try map.put(key_str, try self.parseFlowPairValue());
         }
 
+        return val;
+    }
+
+    /// Flow entries are separated by ',' up to the closing bracket.
+    fn expectFlowEntryEnd(self: *Parser, end: std.meta.Tag(Token)) !void {
+        const token = try self.peekToken() orelse return ParseError.UnexpectedEndOfStream;
+        if (token != .flow_entry and token != end) return ParseError.UnexpectedToken;
+    }
+
+    /// Parses a flow pair from its first token: `key: value`, `key`, `: value` or `? key: value`.
+    fn parseFlowPair(self: *Parser, first: Token) !Pair {
+        var token = first;
+        if (token == .key) token = try self.nextToken() orelse return ParseError.UnexpectedEndOfStream;
+        switch (token) {
+            .value, .flow_entry, .flow_mapping_end, .flow_sequence_end => {
+                self.pushBack(token);
+                return self.finishFlowPair(.{ .null = {} });
+            },
+            else => return self.finishFlowPair(try self.parseValue(token)),
+        }
+    }
+
+    /// Completes a flow pair whose key is parsed; without a ':' the value is empty.
+    fn finishFlowPair(self: *Parser, key: Value) !Pair {
+        const token = try self.nextToken() orelse return ParseError.UnexpectedEndOfStream;
+        if (token != .value) {
+            self.pushBack(token);
+            return .{ .key = key, .value = .{ .null = {} } };
+        }
+        return .{ .key = key, .value = try self.parseFlowPairValue() };
+    }
+
+    fn singlePairMapping(self: *Parser, pair: Pair) !Value {
+        var val = Value.initMapping(self.allocator);
+        try val.asMapping().?.put(pair.key, pair.value);
         return val;
     }
 
@@ -359,26 +374,11 @@ pub const Parser = struct {
         const token = try self.nextToken() orelse return ParseError.UnexpectedEndOfStream;
         switch (token) {
             .flow_entry, .flow_mapping_end, .flow_sequence_end => {
-                self.peeked_token = token;
+                self.pushBack(token);
                 return .{ .null = {} };
             },
             else => return self.parseValue(token),
         }
-    }
-
-    fn parseAnchoredNode(self: *Parser, anchor: []const u8) !Value {
-        const token = try self.nextToken();
-        if (token == null) {
-            return ParseError.UnexpectedEndOfStream;
-        }
-
-        const value = try self.parseValue(token.?);
-
-        // Store the anchor
-        const anchor_copy = try self.allocator.dupe(u8, anchor);
-        try self.anchors.put(anchor_copy, value);
-
-        return value;
     }
 
     fn resolveAlias(self: *Parser, alias: []const u8) !Value {
@@ -387,15 +387,6 @@ pub const Parser = struct {
             return try value.deepCopy(self.allocator);
         }
         return ParseError.UnknownAlias;
-    }
-
-    fn parseTaggedNode(self: *Parser, tag: []const u8) !Value {
-        self.current_tag = tag;
-        const token = try self.nextToken();
-        if (token == null) {
-            return ParseError.UnexpectedEndOfStream;
-        }
-        return try self.parseValue(token.?);
     }
 };
 

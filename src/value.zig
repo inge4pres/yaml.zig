@@ -13,8 +13,80 @@ pub const Value = union(enum) {
 
     /// Collection of YAML values is a list
     pub const Sequence = std.ArrayList(Value);
-    /// Representation of a YAML dictionary
-    pub const Mapping = std.StringHashMap(Value);
+    /// A YAML dictionary. Keys are any `Value`, compared structurally, and keep their insertion order.
+    pub const Mapping = struct {
+        allocator: Allocator,
+        entries: Entries = .empty,
+
+        pub const Entries = std.ArrayHashMapUnmanaged(Value, Value, KeyContext, true);
+
+        const KeyContext = struct {
+            pub fn hash(_: KeyContext, key: Value) u32 {
+                return @truncate(key.hash());
+            }
+
+            pub fn eql(_: KeyContext, a: Value, b: Value, _: usize) bool {
+                return a.eql(b);
+            }
+        };
+
+        pub fn init(allocator: Allocator) Mapping {
+            return .{ .allocator = allocator };
+        }
+
+        /// Frees the table only; `Value.deinit` frees the keys and values too.
+        pub fn deinit(self: *Mapping) void {
+            self.entries.deinit(self.allocator);
+        }
+
+        /// Adds or replaces the entry for `key`, a `Value` or an allocated string. The mapping takes
+        /// ownership of both; replacing keeps the stored key and frees neither the given key nor the old value.
+        pub fn put(self: *Mapping, key: anytype, value: Value) !void {
+            try self.entries.put(self.allocator, toKey(key), value);
+        }
+
+        /// Looks up `key`, a `Value` or a string.
+        pub fn get(self: Mapping, key: anytype) ?Value {
+            return self.entries.get(toKey(key));
+        }
+
+        pub fn getPtr(self: Mapping, key: anytype) ?*Value {
+            return self.entries.getPtr(toKey(key));
+        }
+
+        pub fn contains(self: Mapping, key: anytype) bool {
+            return self.entries.contains(toKey(key));
+        }
+
+        pub fn count(self: Mapping) usize {
+            return self.entries.count();
+        }
+
+        /// The keys in insertion order, index-aligned with `values`.
+        pub fn keys(self: Mapping) []Value {
+            return self.entries.keys();
+        }
+
+        pub fn values(self: Mapping) []Value {
+            return self.entries.values();
+        }
+
+        pub fn iterator(self: *const Mapping) Entries.Iterator {
+            return self.entries.iterator();
+        }
+
+        pub fn ensureTotalCapacity(self: *Mapping, n: usize) !void {
+            try self.entries.ensureTotalCapacity(self.allocator, n);
+        }
+
+        // Strings are the usual key, so they need no wrapping.
+        fn toKey(key: anytype) Value {
+            return switch (@typeInfo(@TypeOf(key))) {
+                .pointer => .{ .string = key },
+                else => key,
+            };
+        }
+    };
 
     pub fn deinit(self: *Value, allocator: Allocator) void {
         switch (self.*) {
@@ -25,10 +97,9 @@ pub const Value = union(enum) {
                 seq.deinit(allocator);
             },
             .mapping => |*map| {
-                var iter = map.iterator();
-                while (iter.next()) |entry| {
-                    allocator.free(entry.key_ptr.*);
-                    entry.value_ptr.deinit(allocator);
+                for (map.keys(), map.values()) |*key, *value| {
+                    key.deinit(allocator);
+                    value.deinit(allocator);
                 }
                 map.deinit();
             },
@@ -86,6 +157,60 @@ pub const Value = union(enum) {
         return self == .null;
     }
 
+    /// Structural equality, the way YAML compares mapping keys: mappings match whatever their entry order.
+    pub fn eql(a: Value, b: Value) bool {
+        if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
+        return switch (a) {
+            .null => true,
+            .bool => |x| x == b.bool,
+            .int => |x| x == b.int,
+            // Bit equality keeps a NaN key findable.
+            .float => |x| @as(u64, @bitCast(x)) == @as(u64, @bitCast(b.float)),
+            .string => |x| std.mem.eql(u8, x, b.string),
+            .sequence => |x| {
+                if (x.items.len != b.sequence.items.len) return false;
+                for (x.items, b.sequence.items) |p, q| {
+                    if (!p.eql(q)) return false;
+                }
+                return true;
+            },
+            .mapping => |x| {
+                if (x.count() != b.mapping.count()) return false;
+                for (x.keys(), x.values()) |key, value| {
+                    const other = b.mapping.get(key) orelse return false;
+                    if (!value.eql(other)) return false;
+                }
+                return true;
+            },
+        };
+    }
+
+    /// A hash consistent with `eql`.
+    pub fn hash(self: Value) u64 {
+        var h = std.hash.Wyhash.init(@intFromEnum(std.meta.activeTag(self)));
+        switch (self) {
+            .null => {},
+            .bool => |x| h.update(&.{@intFromBool(x)}),
+            .int => |x| h.update(std.mem.asBytes(&x)),
+            .float => |x| h.update(std.mem.asBytes(&x)),
+            .string => |x| h.update(x),
+            .sequence => |x| for (x.items) |item| {
+                const item_hash = item.hash();
+                h.update(std.mem.asBytes(&item_hash));
+            },
+            .mapping => |x| {
+                // A sum of entry hashes ignores entry order, as `eql` does.
+                var sum: u64 = 0;
+                for (x.keys(), x.values()) |key, value| {
+                    const entry = [2]u64{ key.hash(), value.hash() };
+                    sum +%= std.hash.Wyhash.hash(0, std.mem.asBytes(&entry));
+                }
+                h.update(std.mem.asBytes(&sum));
+            },
+        }
+        return h.final();
+    }
+
     // Create convenience constructors
     pub fn fromBool(b: bool) Value {
         return .{ .bool = b };
@@ -132,11 +257,8 @@ pub const Value = union(enum) {
             .mapping => |map| {
                 var new_map = Mapping.init(allocator);
                 try new_map.ensureTotalCapacity(map.count());
-                var iter = map.iterator();
-                while (iter.next()) |entry| {
-                    const key_copy = try allocator.dupe(u8, entry.key_ptr.*);
-                    const value_copy = try entry.value_ptr.deepCopy(allocator);
-                    try new_map.put(key_copy, value_copy);
+                for (map.keys(), map.values()) |key, value| {
+                    try new_map.put(try key.deepCopy(allocator), try value.deepCopy(allocator));
                 }
                 return .{ .mapping = new_map };
             },
@@ -161,13 +283,11 @@ pub const Value = union(enum) {
             },
             .mapping => |map| {
                 try writer.writeAll("{");
-                var iter = map.iterator();
-                var first = true;
-                while (iter.next()) |entry| {
-                    if (!first) try writer.writeAll(", ");
-                    first = false;
-                    try writer.print("{s}: ", .{entry.key_ptr.*});
-                    try entry.value_ptr.format(writer);
+                for (map.keys(), map.values(), 0..) |key, value, i| {
+                    if (i > 0) try writer.writeAll(", ");
+                    try key.format(writer);
+                    try writer.writeAll(": ");
+                    try value.format(writer);
                 }
                 try writer.writeAll("}");
             },

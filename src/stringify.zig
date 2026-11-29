@@ -159,33 +159,26 @@ const Writer = struct {
             return;
         }
 
-        // Block style - collect and sort keys for deterministic output
-        var keys = std.ArrayList([]const u8).empty;
-        defer keys.deinit(std.heap.page_allocator);
-
-        var iter = map.iterator();
-        while (iter.next()) |entry| {
-            try keys.append(std.heap.page_allocator, entry.key_ptr.*);
-        }
-
-        std.mem.sort([]const u8, keys.items, {}, struct {
-            fn lessThan(_: void, a: []const u8, b: []const u8) bool {
-                return std.mem.order(u8, a, b) == .lt;
-            }
-        }.lessThan);
-
-        for (keys.items, 0..) |key, i| {
+        // Block style, in insertion order
+        for (map.keys(), map.values(), 0..) |key, val, i| {
             if (i > 0) {
                 try self.writer.writeAll("\n");
                 try self.writeIndent();
             }
 
-            // Write key
-            try self.writeString(key);
+            if (isCollection(key)) {
+                // A collection key goes after an explicit `? ` and its value after a `: ` below it.
+                try self.writer.writeAll("? ");
+                self.indent_cursor += 1;
+                try self.writeValue(key, true);
+                self.indent_cursor -= 1;
+                try self.writer.writeAll("\n");
+                try self.writeIndent();
+            } else {
+                try self.writeValue(key, true);
+            }
             try self.writer.writeAll(": ");
 
-            // Write value
-            const val = map.get(key).?;
             const needs_nesting = switch (val) {
                 .sequence, .mapping => true,
                 else => false,
@@ -205,27 +198,11 @@ const Writer = struct {
 
     fn writeFlowMapping(self: *Self, map: Value.Mapping) !void {
         try self.writer.writeAll("{");
-
-        // Collect and sort keys
-        var keys = std.ArrayList([]const u8).empty;
-        defer keys.deinit(std.heap.page_allocator);
-
-        var iter = map.iterator();
-        while (iter.next()) |entry| {
-            try keys.append(std.heap.page_allocator, entry.key_ptr.*);
-        }
-
-        std.mem.sort([]const u8, keys.items, {}, struct {
-            fn lessThan(_: void, a: []const u8, b: []const u8) bool {
-                return std.mem.order(u8, a, b) == .lt;
-            }
-        }.lessThan);
-
-        for (keys.items, 0..) |key, i| {
+        for (map.keys(), map.values(), 0..) |key, val, i| {
             if (i > 0) try self.writer.writeAll(", ");
-            try self.writeString(key);
+            try self.writeValue(key, true);
             try self.writer.writeAll(": ");
-            try self.writeValue(map.get(key).?, true);
+            try self.writeValue(val, true);
         }
 
         try self.writer.writeAll("}");
@@ -242,16 +219,7 @@ const Writer = struct {
         var estimated_length: usize = 2; // []
         for (items, 0..) |item, i| {
             if (i > 0) estimated_length += 2; // ", "
-
-            const item_len = switch (item) {
-                .null => 4,
-                .bool => 5,
-                .int => 10,
-                .float => 15,
-                .string => |s| s.len + 2, // Quotes
-                else => return false, // Complex items
-            };
-            estimated_length += item_len;
+            estimated_length += scalarWidth(item) orelse return false;
         }
         return estimated_length <= self.options.flow_threshold;
     }
@@ -261,27 +229,35 @@ const Writer = struct {
         if (map.count() > 4) return false;
 
         var estimated_length: usize = 2; // {}
-        var iter = map.iterator();
-        var first = true;
-        while (iter.next()) |entry| {
-            if (!first) estimated_length += 2; // ", "
-            first = false;
-
-            estimated_length += entry.key_ptr.*.len + 2; // key + ": "
-
-            const val_len = switch (entry.value_ptr.*) {
-                .null => 4,
-                .bool => 5,
-                .int => 10,
-                .float => 15,
-                .string => |s| s.len + 2,
-                else => return false, // Complex values
-            };
-            estimated_length += val_len;
+        for (map.keys(), map.values(), 0..) |key, val, i| {
+            if (i > 0) estimated_length += 2; // ", "
+            estimated_length += (scalarWidth(key) orelse return false) + 2; // key + ": "
+            estimated_length += scalarWidth(val) orelse return false;
         }
         return estimated_length <= self.options.flow_threshold;
     }
 };
+
+/// An estimate of a scalar's width in flow style, or null for a collection.
+fn scalarWidth(value: Value) ?usize {
+    return switch (value) {
+        .null => 4,
+        .bool => 5,
+        .int => 10,
+        .float => 15,
+        .string => |s| s.len + 2, // Quotes
+        .sequence, .mapping => null,
+    };
+}
+
+/// Non-empty collections need block style; empty ones print inline as `[]` and `{}`.
+fn isCollection(value: Value) bool {
+    return switch (value) {
+        .sequence => |seq| seq.items.len > 0,
+        .mapping => |map| map.count() > 0,
+        else => false,
+    };
+}
 
 /// Determines if a string needs quoting in YAML
 fn needsQuoting(s: []const u8) bool {

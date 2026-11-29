@@ -2,6 +2,8 @@ const std = @import("std");
 const testing = std.testing;
 const yaml = @import("yaml");
 const parseFromSlice = yaml.parseFromSlice;
+const Value = yaml.Value;
+const null_key = Value{ .null = {} };
 
 test "parse null values" {
     {
@@ -252,7 +254,7 @@ test "parse an empty mapping value at the end of the document" {
 }
 
 test "parse a document holding only markers as null" {
-    for ([_][]const u8{ "...\n", "# comment\n...\n", "---\n...\n" }) |input| {
+    for ([_][]const u8{ "...\n", "# comment\n...\n", "---\n...\n", "---\n---\n" }) |input| {
         var parsed = try parseFromSlice(testing.allocator, input);
         defer parsed.deinit();
         try testing.expect(parsed.value.isNull());
@@ -299,4 +301,367 @@ test "reject a flow sequence pair whose key and colon are on different lines" {
     for ([_][]const u8{ "[ key\n  : value ]", "[ \"key\"\n  :value ]" }) |input| {
         try testing.expectError(error.InvalidSyntax, parseFromSlice(testing.allocator, input));
     }
+}
+
+test "parse dashes and dots not forming a document marker as plain scalars" {
+    var parsed = try parseFromSlice(testing.allocator, "- ---word\n- ...x\n- a ---\n");
+    defer parsed.deinit();
+
+    const seq = parsed.value.sequence.items;
+    try testing.expectEqualStrings("---word", seq[0].asString().?);
+    try testing.expectEqualStrings("...x", seq[1].asString().?);
+    try testing.expectEqualStrings("a ---", seq[2].asString().?);
+
+    var top = try parseFromSlice(testing.allocator, "---word\n");
+    defer top.deinit();
+    try testing.expectEqualStrings("---word", top.value.asString().?);
+}
+
+test "parse a document after directives" {
+    var parsed = try parseFromSlice(testing.allocator, "%YAML 1.2\n%TAG !e! tag:example.com,2000:\n---\na: 1\n");
+    defer parsed.deinit();
+
+    try testing.expectEqual(@as(i64, 1), parsed.value.mapping.get("a").?.asInt().?);
+}
+
+test "resolve tags through %TAG handles" {
+    {
+        // A handle mapped to the YAML core prefix keeps the core types.
+        var parsed = try parseFromSlice(testing.allocator, "%TAG !y! tag:yaml.org,2002:\n---\n[!y!int \"7\", !y!str 8]\n");
+        defer parsed.deinit();
+        try testing.expectEqual(@as(i64, 7), parsed.value.sequence.items[0].asInt().?);
+        try testing.expectEqualStrings("8", parsed.value.sequence.items[1].asString().?);
+    }
+    {
+        // Redefining !! takes it away from the core types.
+        var parsed = try parseFromSlice(testing.allocator, "%TAG !! tag:example.com,2000:app/\n---\n!!int 1 - 3\n");
+        defer parsed.deinit();
+        try testing.expectEqualStrings("1 - 3", parsed.value.asString().?);
+    }
+}
+
+test "a tag on a collection or a key does not leak into later scalars" {
+    var parsed = try parseFromSlice(testing.allocator,
+        \\- !shape
+        \\  a: &x 1
+        \\  b: 0x10
+        \\- !!str k: 2
+        \\- !!seq [3]
+        \\
+    );
+    defer parsed.deinit();
+
+    const seq = parsed.value.sequence.items;
+    try testing.expectEqual(@as(i64, 16), seq[0].mapping.get("b").?.asInt().?);
+    try testing.expectEqual(@as(i64, 2), seq[1].mapping.get("k").?.asInt().?);
+    try testing.expectEqual(@as(i64, 3), seq[2].sequence.items[0].asInt().?);
+}
+
+test "parse flow entries with missing keys, missing values and explicit keys" {
+    var parsed = try parseFromSlice(testing.allocator,
+        \\- { a, b:, ? c : 1, ? d, : e, ? }
+        \\- [ : f, ? g : h ]
+        \\
+    );
+    defer parsed.deinit();
+
+    const map = parsed.value.sequence.items[0].mapping;
+    try testing.expectEqual(5, map.count());
+    try testing.expect(map.get("a").?.isNull());
+    try testing.expect(map.get("b").?.isNull());
+    try testing.expectEqual(@as(i64, 1), map.get("c").?.asInt().?);
+    try testing.expect(map.get("d").?.isNull());
+    // Both `: e` and `? ` have the empty key, so the later entry wins.
+    try testing.expect(map.get(null_key).?.isNull());
+
+    const pairs = parsed.value.sequence.items[1].sequence.items;
+    try testing.expectEqualStrings("f", pairs[0].mapping.get(null_key).?.asString().?);
+    try testing.expectEqualStrings("h", pairs[1].mapping.get("g").?.asString().?);
+}
+
+test "reject flow entries not separated by a comma" {
+    for ([_][]const u8{ "{ foo: 1\n bar: 2 }", "[ \"a\" \"b\" ]", "{ \"a\" \"b\" }" }) |input| {
+        try testing.expectError(error.UnexpectedToken, parseFromSlice(testing.allocator, input));
+    }
+}
+
+test "fold line breaks in multi-line flow scalars" {
+    var parsed = try parseFromSlice(testing.allocator,
+        \\[ "a  
+        \\    b", 'c
+        \\
+        \\    d', "e\
+        \\    f", "g\t
+        \\    h", i
+        \\    j ]
+    );
+    defer parsed.deinit();
+
+    const seq = parsed.value.sequence.items;
+    try testing.expectEqualStrings("a b", seq[0].asString().?);
+    try testing.expectEqualStrings("c\nd", seq[1].asString().?);
+    try testing.expectEqualStrings("ef", seq[2].asString().?);
+    try testing.expectEqualStrings("g\t h", seq[3].asString().?);
+    try testing.expectEqualStrings("i j", seq[4].asString().?);
+}
+
+test "parse multi-line plain scalars in block context" {
+    var parsed = try parseFromSlice(testing.allocator,
+        \\a: b
+        \\  c
+        \\seq:
+        \\- d
+        \\  e # comment
+        \\- k: f
+        \\    g
+        \\  l: m
+        \\top: h
+        \\
+        \\  i
+        \\last: j
+        \\
+    );
+    defer parsed.deinit();
+
+    const map = parsed.value.mapping;
+    try testing.expectEqualStrings("b c", map.get("a").?.asString().?);
+    const seq = map.get("seq").?.sequence.items;
+    try testing.expectEqualStrings("d e", seq[0].asString().?);
+    try testing.expectEqualStrings("f g", seq[1].mapping.get("k").?.asString().?);
+    try testing.expectEqualStrings("m", seq[1].mapping.get("l").?.asString().?);
+    try testing.expectEqualStrings("h\ni", map.get("top").?.asString().?);
+    try testing.expectEqualStrings("j", map.get("last").?.asString().?);
+
+    var top = try parseFromSlice(testing.allocator, "x\ny\n");
+    defer top.deinit();
+    try testing.expectEqualStrings("x y", top.value.asString().?);
+}
+
+test "parse explicit block mapping keys" {
+    var parsed = try parseFromSlice(testing.allocator,
+        \\? a
+        \\? b
+        \\: 1
+        \\? "block"
+        \\: - x
+        \\  - y
+        \\c: 2
+        \\? d
+        \\  e
+        \\: f
+        \\  g
+        \\
+    );
+    defer parsed.deinit();
+
+    const map = parsed.value.mapping;
+    try testing.expectEqual(5, map.count());
+    try testing.expect(map.get("a").?.isNull());
+    try testing.expectEqual(@as(i64, 1), map.get("b").?.asInt().?);
+    try testing.expectEqualStrings("y", map.get("block").?.sequence.items[1].asString().?);
+    try testing.expectEqual(@as(i64, 2), map.get("c").?.asInt().?);
+    try testing.expectEqualStrings("f g", map.get("d e").?.asString().?);
+}
+
+test "parse empty block mapping keys as null" {
+    var top = try parseFromSlice(testing.allocator, ": a\n");
+    defer top.deinit();
+    try testing.expectEqualStrings("a", top.value.mapping.get(null_key).?.asString().?);
+
+    var nested = try parseFromSlice(testing.allocator, "- :\n");
+    defer nested.deinit();
+    try testing.expect(nested.value.sequence.items[0].mapping.get(null_key).?.isNull());
+}
+
+test "parse anchors and tags on empty block nodes" {
+    var parsed = try parseFromSlice(testing.allocator,
+        \\- &a
+        \\- !!str
+        \\- k: &b
+        \\  l: *b
+        \\- !!null : v
+        \\- ? &c
+        \\  : *c
+        \\
+    );
+    defer parsed.deinit();
+
+    const seq = parsed.value.sequence.items;
+    try testing.expectEqual(5, seq.len);
+    try testing.expect(seq[0].isNull());
+    try testing.expectEqualStrings("", seq[1].asString().?);
+    try testing.expect(seq[2].mapping.get("k").?.isNull());
+    try testing.expect(seq[2].mapping.get("l").?.isNull());
+    try testing.expectEqualStrings("v", seq[3].mapping.get(null_key).?.asString().?);
+    try testing.expect(seq[4].mapping.get(null_key).?.isNull());
+
+    var root = try parseFromSlice(testing.allocator, "!\n");
+    defer root.deinit();
+    try testing.expectEqualStrings("", root.value.asString().?);
+}
+
+test "parse nested block sequences bounded by their column" {
+    var parsed = try parseFromSlice(testing.allocator,
+        \\- - a
+        \\  - b
+        \\- c:
+        \\  - d
+        \\- e
+        \\
+    );
+    defer parsed.deinit();
+
+    const seq = parsed.value.sequence.items;
+    try testing.expectEqual(3, seq.len);
+    try testing.expectEqualStrings("b", seq[0].sequence.items[1].asString().?);
+    try testing.expectEqualStrings("d", seq[1].mapping.get("c").?.sequence.items[0].asString().?);
+    try testing.expectEqualStrings("e", seq[2].asString().?);
+}
+
+test "anchor block mapping keys and allow ':' in anchor names" {
+    var parsed = try parseFromSlice(testing.allocator,
+        \\&k a: b
+        \\c: *k
+        \\&x: d: e
+        \\f: *x:
+        \\
+    );
+    defer parsed.deinit();
+
+    const map = parsed.value.mapping;
+    try testing.expectEqualStrings("a", map.get("c").?.asString().?);
+    try testing.expectEqualStrings("d", map.get("f").?.asString().?);
+}
+
+test "reject tabs before a compact block collection" {
+    for ([_][]const u8{ "-\t-\n", "- \t-\n", "?\tkey:\n", "? -\n:\t-\n" }) |input| {
+        try testing.expectError(error.InvalidSyntax, parseFromSlice(testing.allocator, input));
+    }
+
+    // A tab may separate an indicator from a scalar.
+    var parsed = try parseFromSlice(testing.allocator, "-\t-1\n");
+    defer parsed.deinit();
+    try testing.expectEqual(@as(i64, -1), parsed.value.sequence.items[0].asInt().?);
+}
+
+test "parse block scalars with indentation, chomping and folding" {
+    var parsed = try parseFromSlice(testing.allocator,
+        \\lit: |
+        \\  a
+        \\   b
+        \\
+        \\  c
+        \\strip: |-
+        \\  x
+        \\
+        \\keep: |+
+        \\  y
+        \\
+        \\folded: >
+        \\  one
+        \\  two
+        \\
+        \\  three
+        \\    indented
+        \\  four
+        \\explicit: |2
+        \\   z
+        \\seq:
+        \\- !!str >-
+        \\ w
+        \\  v
+        \\empty: |
+        \\last: end
+        \\
+    );
+    defer parsed.deinit();
+
+    const map = parsed.value.mapping;
+    try testing.expectEqualStrings("a\n b\n\nc\n", map.get("lit").?.asString().?);
+    try testing.expectEqualStrings("x", map.get("strip").?.asString().?);
+    try testing.expectEqualStrings("y\n\n", map.get("keep").?.asString().?);
+    try testing.expectEqualStrings("one two\nthree\n  indented\nfour\n", map.get("folded").?.asString().?);
+    try testing.expectEqualStrings(" z\n", map.get("explicit").?.asString().?);
+    try testing.expectEqualStrings("w\n v", map.get("seq").?.sequence.items[0].asString().?);
+    try testing.expectEqualStrings("", map.get("empty").?.asString().?);
+    try testing.expectEqualStrings("end", map.get("last").?.asString().?);
+
+    var root = try parseFromSlice(testing.allocator, "--- |\nfoo\n");
+    defer root.deinit();
+    try testing.expectEqualStrings("foo\n", root.value.asString().?);
+}
+
+test "decode every double-quoted escape" {
+    var parsed = try parseFromSlice(testing.allocator,
+        \\- "\0\a\b\t\n\v\f\r\e\ \"\/\\"
+        \\- "\N\_\L\P"
+        \\- "\x41\u263A\U0001F600"
+        \\
+    );
+    defer parsed.deinit();
+
+    const seq = parsed.value.sequence.items;
+    try testing.expectEqualStrings("\x00\x07\x08\t\n\x0b\x0c\r\x1b \"/\\", seq[0].asString().?);
+    try testing.expectEqualStrings("\u{85}\u{a0}\u{2028}\u{2029}", seq[1].asString().?);
+    try testing.expectEqualStrings("A\u{263A}\u{1F600}", seq[2].asString().?);
+
+    // A backslash before a literal tab escapes the tab.
+    var tab = try parseFromSlice(testing.allocator, "\"a\\\tb\"");
+    defer tab.deinit();
+    try testing.expectEqualStrings("a\tb", tab.value.asString().?);
+
+    try testing.expectError(error.InvalidSyntax, parseFromSlice(testing.allocator, "\"\\q\""));
+    try testing.expectError(error.InvalidSyntax, parseFromSlice(testing.allocator, "\"\\x4\""));
+}
+
+test "resolve mapping keys like any other node" {
+    var parsed = try parseFromSlice(testing.allocator,
+        \\1: int
+        \\"1": string
+        \\true: bool
+        \\~: tilde
+        \\!!str 2: tagged
+        \\{x: 1}: flow
+        \\
+    );
+    defer parsed.deinit();
+
+    const map = parsed.value.mapping;
+    try testing.expectEqual(6, map.count());
+    try testing.expectEqualStrings("int", map.get(Value.fromInt(1)).?.asString().?);
+    try testing.expectEqualStrings("string", map.get("1").?.asString().?);
+    try testing.expectEqualStrings("bool", map.get(Value.fromBool(true)).?.asString().?);
+    try testing.expectEqualStrings("tilde", map.get(null_key).?.asString().?);
+    try testing.expectEqualStrings("tagged", map.get("2").?.asString().?);
+    // Insertion order is kept.
+    try testing.expectEqual(@as(i64, 1), map.keys()[0].asInt().?);
+    try testing.expectEqualStrings("x", map.keys()[5].mapping.keys()[0].asString().?);
+}
+
+test "parse sequences and mappings as mapping keys" {
+    var parsed = try parseFromSlice(testing.allocator,
+        \\? - a
+        \\  - b
+        \\: seq
+        \\? c: d
+        \\: map
+        \\[e, f]: flow seq
+        \\flow: { [g]: h, {i: j}: k }
+        \\
+    );
+    defer parsed.deinit();
+
+    const map = parsed.value.mapping;
+    try testing.expectEqual(4, map.count());
+    try testing.expectEqualStrings("b", map.keys()[0].sequence.items[1].asString().?);
+    try testing.expectEqualStrings("seq", map.values()[0].asString().?);
+    try testing.expectEqualStrings("d", map.keys()[1].mapping.get("c").?.asString().?);
+    try testing.expectEqualStrings("map", map.values()[1].asString().?);
+    try testing.expectEqualStrings("f", map.keys()[2].sequence.items[1].asString().?);
+    try testing.expectEqualStrings("flow seq", map.values()[2].asString().?);
+    const flow = map.get("flow").?.mapping;
+    try testing.expectEqualStrings("g", flow.keys()[0].sequence.items[0].asString().?);
+    try testing.expectEqualStrings("h", flow.values()[0].asString().?);
+    try testing.expectEqualStrings("j", flow.keys()[1].mapping.get("i").?.asString().?);
+    try testing.expectEqualStrings("k", flow.values()[1].asString().?);
 }

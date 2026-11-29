@@ -52,6 +52,7 @@ test {
     // Zig skips unreferenced functions, so force the whole public API to compile under test.
     std.testing.refAllDecls(@This());
     std.testing.refAllDecls(Value);
+    std.testing.refAllDecls(Value.Mapping);
     std.testing.refAllDecls(Parser);
     std.testing.refAllDecls(Parsed);
     std.testing.refAllDecls(Scanner);

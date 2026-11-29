@@ -204,17 +204,24 @@ test "scan document markers" {
 }
 
 test "scan anchors and aliases" {
-    const input = "&anchor value\n*anchor";
+    // Separate entries: at the root, `value` would continue onto a following line at column 0.
+    const input = "- &anchor value\n- *anchor";
     var scanner = try Scanner.init(testing.allocator, input);
     defer scanner.deinit();
 
     var token = try scanner.next();
+    try testing.expect(token.? == .block_entry);
+
+    token = try scanner.next();
     try testing.expect(token.? == .anchor);
     try testing.expectEqualStrings("anchor", token.?.anchor);
 
     token = try scanner.next();
     try testing.expect(token.? == .scalar);
     try testing.expectEqualStrings("value", token.?.scalar.value);
+
+    token = try scanner.next();
+    try testing.expect(token.? == .block_entry);
 
     token = try scanner.next();
     try testing.expect(token.? == .alias);
@@ -257,15 +264,17 @@ test "scan with comments" {
 }
 
 test "scan literal block scalar" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+
     const input = "|\n  line1\n  line2";
-    var scanner = try Scanner.init(testing.allocator, input);
+    var scanner = try Scanner.init(arena.allocator(), input);
     defer scanner.deinit();
 
     const token = try scanner.next();
     try testing.expect(token.? == .scalar);
     try testing.expect(token.?.scalar.style == .literal);
-    try testing.expect(std.mem.indexOf(u8, token.?.scalar.value, "line1") != null);
-    try testing.expect(std.mem.indexOf(u8, token.?.scalar.value, "line2") != null);
+    try testing.expectEqualStrings("line1\nline2", token.?.scalar.value);
 }
 
 test "scan folded block scalar" {

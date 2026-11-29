@@ -62,8 +62,15 @@ pub const Scanner = struct {
     done: bool,
     // A quoted scalar or closed flow collection lets a flow ':' follow with no space.
     after_json_node: bool,
-    // Whether a line break separates the last scanned token from the one before it.
-    line_break_before: bool,
+    // Where the last scanned token starts: 1-based line, 0-based column, and whether a tab is in
+    // the blanks right before it on its line.
+    token_line: usize,
+    token_column: usize,
+    token_after_tab: bool,
+    // shortcut: handles persist across documents; reset them per document once multi-document parsing exists.
+    tag_handles: std.ArrayList(TagHandle),
+
+    const TagHandle = struct { handle: []const u8, prefix: []const u8 };
 
     pub fn init(allocator: Allocator, input: []const u8) !Scanner {
         var scanner = Scanner{
@@ -77,7 +84,10 @@ pub const Scanner = struct {
             .tokens = std.ArrayList(Token).empty,
             .done = false,
             .after_json_node = false,
-            .line_break_before = false,
+            .token_line = 1,
+            .token_column = 0,
+            .token_after_tab = false,
+            .tag_handles = .empty,
         };
         try scanner.indent_stack.append(allocator, 0);
         return scanner;
@@ -86,6 +96,7 @@ pub const Scanner = struct {
     pub fn deinit(self: *Scanner) void {
         self.indent_stack.deinit(self.allocator);
         self.tokens.deinit(self.allocator);
+        self.tag_handles.deinit(self.allocator);
     }
 
     pub fn next(self: *Scanner) !?Token {
@@ -97,9 +108,14 @@ pub const Scanner = struct {
             return null;
         }
 
-        const line_before = self.line;
-        self.skipWhitespaceAndComments();
-        self.line_break_before = self.line != line_before;
+        try self.skipWhitespaceAndComments();
+        self.token_line = self.line;
+        self.token_column = self.column - 1;
+        self.token_after_tab = false;
+        var p = self.pos;
+        while (p > 0 and isBlank(self.input[p - 1])) : (p -= 1) {
+            if (self.input[p - 1] == '\t') self.token_after_tab = true;
+        }
 
         if (self.pos >= self.input.len) {
             self.done = true;
@@ -153,10 +169,7 @@ pub const Scanner = struct {
         // Block indicators
         switch (c) {
             '-' => {
-                if (self.pos + 2 < self.input.len and
-                    self.input[self.pos + 1] == '-' and
-                    self.input[self.pos + 2] == '-')
-                {
+                if (self.isDocumentMarker("---")) {
                     self.pos += 3;
                     self.column += 3;
                     return .document_start;
@@ -167,17 +180,14 @@ pub const Scanner = struct {
                 }
             },
             '.' => {
-                if (self.pos + 2 < self.input.len and
-                    self.input[self.pos + 1] == '.' and
-                    self.input[self.pos + 2] == '.')
-                {
+                if (self.isDocumentMarker("...")) {
                     self.pos += 3;
                     self.column += 3;
                     return .document_end;
                 }
             },
             ':' => {
-                if (self.isWhitespaceOrEnd(self.pos + 1) or (self.flow_level > 0 and self.after_json_node)) {
+                if (self.isValueIndicatorAt(self.pos) or (self.flow_level > 0 and self.after_json_node)) {
                     self.advance();
                     return .value;
                 }
@@ -205,17 +215,9 @@ pub const Scanner = struct {
             '"' => {
                 return .{ .scalar = try self.scanDoubleQuoted(token_indent) };
             },
-            '|' => {
-                if (self.isWhitespaceOrEnd(self.pos + 1)) {
-                    self.advance();
-                    return .{ .scalar = try self.scanLiteral(token_indent) };
-                }
-            },
-            '>' => {
-                if (self.isWhitespaceOrEnd(self.pos + 1)) {
-                    self.advance();
-                    return .{ .scalar = try self.scanFolded(token_indent) };
-                }
+            '|', '>' => {
+                // Both are indicators, so in block context they always open a block scalar.
+                if (self.flow_level == 0) return .{ .scalar = try self.scanBlockScalar(token_indent) };
             },
             else => {},
         }
@@ -229,6 +231,7 @@ pub const Scanner = struct {
         var end = self.pos;
         var end_line = self.line;
         var end_column = self.column;
+        const min_continuation = self.plainContinuationIndent(start);
 
         while (self.pos < self.input.len) {
             const c = self.input[self.pos];
@@ -240,13 +243,11 @@ pub const Scanner = struct {
                 }
             }
 
-            // Stop at : followed by whitespace
-            if (c == ':' and self.isWhitespaceOrEnd(self.pos + 1)) {
+            if (c == ':' and self.isValueIndicatorAt(self.pos)) {
                 break;
             }
 
-            // Stop at newline in block context
-            if (c == '\n' and self.flow_level == 0) {
+            if (c == '\n' and self.flow_level == 0 and !self.plainContinuesAfter(self.pos, min_continuation)) {
                 break;
             }
 
@@ -267,7 +268,8 @@ pub const Scanner = struct {
         self.pos = end;
         self.line = end_line;
         self.column = end_column;
-        const value = self.input[start..end];
+        const raw = self.input[start..end];
+        const value = if (std.mem.indexOfScalar(u8, raw, '\n') == null) raw else try self.foldPlainLines(raw);
 
         return .{
             .value = value,
@@ -280,6 +282,7 @@ pub const Scanner = struct {
         self.advance(); // Skip opening '
         var buf = std.ArrayList(u8).empty;
         defer buf.deinit(self.allocator);
+        var keep: usize = 0;
 
         while (self.pos < self.input.len) {
             const c = self.input[self.pos];
@@ -294,10 +297,14 @@ pub const Scanner = struct {
                     self.advance();
                     break;
                 }
+            } else if (c == '\n') {
+                try self.foldQuotedBreak(&buf, keep);
             } else {
                 try buf.append(self.allocator, c);
                 self.advance();
+                if (isBlank(c)) continue;
             }
+            keep = buf.items.len;
         }
 
         const value = try self.allocator.dupe(u8, buf.items);
@@ -312,35 +319,28 @@ pub const Scanner = struct {
         self.advance(); // Skip opening "
         var buf = std.ArrayList(u8).empty;
         defer buf.deinit(self.allocator);
+        // Escapes are content, so only whitespace after `keep` is trimmed at a line break.
+        var keep: usize = 0;
 
         while (self.pos < self.input.len) {
             const c = self.input[self.pos];
             if (c == '"') {
                 self.advance();
                 break;
+            } else if (c == '\n') {
+                try self.foldQuotedBreak(&buf, keep);
+            } else if (c == '\\' and self.pos + 1 < self.input.len and self.input[self.pos + 1] == '\n') {
+                self.advance();
+                try self.foldQuotedBreak(&buf, null);
             } else if (c == '\\') {
                 self.advance();
-                if (self.pos < self.input.len) {
-                    const escape_char = self.input[self.pos];
-                    switch (escape_char) {
-                        'n' => try buf.append(self.allocator, '\n'),
-                        't' => try buf.append(self.allocator, '\t'),
-                        'r' => try buf.append(self.allocator, '\r'),
-                        '\\' => try buf.append(self.allocator, '\\'),
-                        '"' => try buf.append(self.allocator, '"'),
-                        '0' => try buf.append(self.allocator, 0),
-                        // TODO: Handle \uXXXX and \UXXXXXXXX
-                        else => {
-                            try buf.append(self.allocator, '\\');
-                            try buf.append(self.allocator, escape_char);
-                        },
-                    }
-                    self.advance();
-                }
+                if (self.pos < self.input.len) try self.appendEscape(&buf);
             } else {
                 try buf.append(self.allocator, c);
                 self.advance();
+                if (isBlank(c)) continue;
             }
+            keep = buf.items.len;
         }
 
         const value = try self.allocator.dupe(u8, buf.items);
@@ -351,133 +351,305 @@ pub const Scanner = struct {
         };
     }
 
-    fn scanLiteral(self: *Scanner, token_indent: usize) !Token.Scalar {
+    /// Scans a literal (`|`) or folded (`>`) block scalar from its indicator, as libyaml does: content
+    /// lines share one indentation, folded lines join with a space, and chomping decides what becomes
+    /// of the final line breaks.
+    fn scanBlockScalar(self: *Scanner, token_indent: usize) !Token.Scalar {
+        const min_indent = self.plainContinuationIndent(self.pos);
+        const folded = self.input[self.pos] == '>';
+        self.advance();
+
+        var chomp: enum { clip, strip, keep } = .clip;
+        var explicit_indent: ?usize = null;
+        for (0..2) |_| {
+            if (self.pos >= self.input.len) break;
+            const c = self.input[self.pos];
+            if (c == '-' or c == '+') {
+                chomp = if (c == '-') .strip else .keep;
+            } else if (c >= '1' and c <= '9') {
+                explicit_indent = c - '0';
+            } else break;
+            self.advance();
+        }
         self.skipWhitespaceOnLine();
-        if (self.pos < self.input.len and self.input[self.pos] == '\n') {
+        if (self.pos < self.input.len and self.input[self.pos] == '#') {
+            while (self.pos < self.input.len and self.input[self.pos] != '\n') self.advance();
+        }
+        if (self.pos < self.input.len) {
+            if (self.input[self.pos] != '\n') return error.InvalidSyntax;
             self.advance();
         }
 
-        const start = self.pos;
-        const base_indent = self.column - 1;
-
-        while (self.pos < self.input.len) {
-            const line_start = self.pos;
-            const indent = self.countIndent();
-
-            if (indent <= base_indent and self.pos < self.input.len and self.input[self.pos] != '\n') {
-                self.pos = line_start;
-                break;
+        // The indentation is explicit, relative to the owner, or that of the first content line.
+        var indent: usize = undefined;
+        var empty_lines: usize = 0;
+        if (explicit_indent) |m| {
+            indent = min_indent + m - 1;
+            empty_lines = self.skipBlockScalarBreaks(indent);
+        } else {
+            var max_indent: usize = 0;
+            while (self.pos < self.input.len) {
+                switch (self.input[self.pos]) {
+                    ' ' => {
+                        self.advance();
+                        max_indent = @max(max_indent, self.column - 1);
+                    },
+                    '\n' => {
+                        empty_lines += 1;
+                        self.advance();
+                    },
+                    else => break,
+                }
             }
-
-            while (self.pos < self.input.len and self.input[self.pos] != '\n') {
-                self.advance();
-            }
-            if (self.pos < self.input.len) {
-                self.advance();
-            }
-        }
-
-        const value = self.input[start..self.pos];
-        return .{
-            .value = value,
-            .style = .literal,
-            .indent = token_indent,
-        };
-    }
-
-    fn scanFolded(self: *Scanner, token_indent: usize) !Token.Scalar {
-        // Similar to literal but folds single newlines
-        self.skipWhitespaceOnLine();
-        if (self.pos < self.input.len and self.input[self.pos] == '\n') {
-            self.advance();
+            indent = @max(max_indent, min_indent);
         }
 
         var buf = std.ArrayList(u8).empty;
         defer buf.deinit(self.allocator);
-
-        const base_indent = self.column - 1;
-        var last_was_newline = false;
-
-        while (self.pos < self.input.len) {
+        var line_break = false;
+        while (self.atBlockScalarLine(indent)) {
+            try buf.appendNTimes(self.allocator, '\n', empty_lines);
+            const leading_blank = isBlank(self.input[self.pos]);
             const line_start = self.pos;
-            const indent = self.countIndent();
-
-            if (indent <= base_indent and self.pos < self.input.len and self.input[self.pos] != '\n') {
-                self.pos = line_start;
-                break;
-            }
-
-            const line_content_start = self.pos;
-            while (self.pos < self.input.len and self.input[self.pos] != '\n') {
-                self.advance();
-            }
-
-            const line = std.mem.trim(u8, self.input[line_content_start..self.pos], " \t");
-
-            if (line.len == 0) {
+            while (self.pos < self.input.len and self.input[self.pos] != '\n') self.advance();
+            try buf.appendSlice(self.allocator, self.input[line_start..self.pos]);
+            line_break = self.pos < self.input.len;
+            if (line_break) self.advance();
+            empty_lines = self.skipBlockScalarBreaks(indent);
+            if (!self.atBlockScalarLine(indent)) break;
+            // Folding joins two adjacent lines of text; more-indented lines keep their breaks.
+            if (folded and line_break and !leading_blank and !isBlank(self.input[self.pos])) {
+                if (empty_lines == 0) try buf.append(self.allocator, ' ');
+            } else if (line_break) {
                 try buf.append(self.allocator, '\n');
-                last_was_newline = true;
-            } else {
-                if (buf.items.len > 0 and !last_was_newline) {
-                    try buf.append(self.allocator, ' ');
-                }
-                try buf.appendSlice(self.allocator, line);
-                last_was_newline = false;
-            }
-
-            if (self.pos < self.input.len) {
-                self.advance();
             }
         }
+        if (chomp != .strip and line_break) try buf.append(self.allocator, '\n');
+        if (chomp == .keep) try buf.appendNTimes(self.allocator, '\n', empty_lines);
 
-        const value = try self.allocator.dupe(u8, buf.items);
         return .{
-            .value = value,
-            .style = .folded,
+            .value = try self.allocator.dupe(u8, buf.items),
+            .style = if (folded) .folded else .literal,
             .indent = token_indent,
         };
     }
 
+    /// Whether a content line of the block scalar indented by `indent` starts at `pos`.
+    fn atBlockScalarLine(self: *Scanner, indent: usize) bool {
+        return self.pos < self.input.len and self.column - 1 == indent and
+            !self.isDocumentMarker("---") and !self.isDocumentMarker("...");
+    }
+
+    /// Consumes empty lines and up to `indent` spaces of the next line, returning how many lines were empty.
+    fn skipBlockScalarBreaks(self: *Scanner, indent: usize) usize {
+        var empty_lines: usize = 0;
+        while (true) {
+            while (self.column - 1 < indent and self.pos < self.input.len and self.input[self.pos] == ' ') self.advance();
+            if (self.pos >= self.input.len or self.input[self.pos] != '\n') return empty_lines;
+            empty_lines += 1;
+            self.advance();
+        }
+    }
+
+    /// The column a continuation line of the block plain scalar at `start` must reach: past the node that
+    /// owns it, or the scalar's own column when it opens its line.
+    /// shortcut: the scanner keeps no block indentation, so the owner is read from the scalar's line: an implicit
+    /// key, else the innermost `- `, `? ` or `: ` indicator; properties go with what follows them. Track block indents to drop this.
+    fn plainContinuationIndent(self: *Scanner, start: usize) usize {
+        const line_start = if (std.mem.lastIndexOfScalar(u8, self.input[0..start], '\n')) |i| i + 1 else 0;
+        // A node on a document start line is the root, which continues at any column.
+        if (std.mem.startsWith(u8, self.input[line_start..], "---") and self.isWhitespaceOrEnd(line_start + 3)) return 0;
+        var p = line_start;
+        while (p < start and self.input[p] == ' ') p += 1;
+        var indicator: ?usize = null;
+        while (p + 1 < start and std.mem.indexOfScalar(u8, "-?:", self.input[p]) != null and isBlank(self.input[p + 1])) {
+            indicator = p;
+            p += 2;
+            while (p < start and isBlank(self.input[p])) p += 1;
+        }
+        const first = p;
+        while (p < start and (self.input[p] == '&' or self.input[p] == '!')) {
+            while (p < start and !isBlank(self.input[p])) p += 1;
+            while (p < start and isBlank(self.input[p])) p += 1;
+        }
+        if (p < start) return first - line_start + 1;
+        if (indicator) |i| return i - line_start + 1;
+        return first - line_start;
+    }
+
+    /// A block plain scalar goes on past the line break at `newline` when the next non-empty line reaches
+    /// `min_indent` and is neither a comment nor a document marker.
+    fn plainContinuesAfter(self: *Scanner, newline: usize, min_indent: usize) bool {
+        var p = newline + 1;
+        while (true) {
+            const line_start = p;
+            while (p < self.input.len and self.input[p] == ' ') p += 1;
+            const line_indent = p - line_start;
+            while (p < self.input.len and isBlank(self.input[p])) p += 1;
+            if (p >= self.input.len) return false;
+            if (self.input[p] == '\n') {
+                p += 1;
+                continue;
+            }
+            if (self.input[p] == '#') return false;
+            if (p == line_start and
+                (std.mem.startsWith(u8, self.input[p..], "---") or std.mem.startsWith(u8, self.input[p..], "...")) and
+                self.isWhitespaceOrEnd(p + 3)) return false;
+            return line_indent >= min_indent;
+        }
+    }
+
+    /// Decodes the double-quoted escape at `pos`, just past its backslash (YAML 1.2 section 5.7).
+    fn appendEscape(self: *Scanner, buf: *std.ArrayList(u8)) !void {
+        const c = self.input[self.pos];
+        self.advance();
+        const code: u21 = switch (c) {
+            '0' => 0,
+            'a' => 0x07,
+            'b' => 0x08,
+            't', '\t' => '\t',
+            'n' => '\n',
+            'v' => 0x0b,
+            'f' => 0x0c,
+            'r' => '\r',
+            'e' => 0x1b,
+            ' ', '"', '/', '\\' => c,
+            'N' => 0x85,
+            '_' => 0xa0,
+            'L' => 0x2028,
+            'P' => 0x2029,
+            'x' => try self.scanHexEscape(2),
+            'u' => try self.scanHexEscape(4),
+            'U' => try self.scanHexEscape(8),
+            else => return error.InvalidSyntax,
+        };
+        var utf8: [4]u8 = undefined;
+        const len = std.unicode.utf8Encode(code, &utf8) catch return error.InvalidSyntax;
+        try buf.appendSlice(self.allocator, utf8[0..len]);
+    }
+
+    fn scanHexEscape(self: *Scanner, digits: usize) !u21 {
+        if (self.pos + digits > self.input.len) return error.InvalidSyntax;
+        const hex = self.input[self.pos..][0..digits];
+        for (hex) |d| if (!std.ascii.isHex(d)) return error.InvalidSyntax;
+        for (0..digits) |_| self.advance();
+        return std.math.cast(u21, std.fmt.parseInt(u32, hex, 16) catch unreachable) orelse error.InvalidSyntax;
+    }
+
+    /// Folds the line break at `pos` inside a quoted scalar into a space, or one newline per empty line
+    /// after it. An escaped break (`keep == null`) adds no space and keeps the whitespace before it.
+    fn foldQuotedBreak(self: *Scanner, buf: *std.ArrayList(u8), keep: ?usize) !void {
+        if (keep) |k| buf.shrinkRetainingCapacity(k);
+        self.advance();
+        var empty_lines: usize = 0;
+        while (true) {
+            self.skipWhitespaceOnLine();
+            if (self.pos >= self.input.len or self.input[self.pos] != '\n') break;
+            empty_lines += 1;
+            self.advance();
+        }
+        if (empty_lines > 0) {
+            try buf.appendNTimes(self.allocator, '\n', empty_lines);
+        } else if (keep != null) {
+            try buf.append(self.allocator, ' ');
+        }
+    }
+
+    /// Joins the lines of a multi-line plain scalar the same way: a space per break, or a newline per empty line.
+    fn foldPlainLines(self: *Scanner, raw: []const u8) ![]const u8 {
+        var out = std.ArrayList(u8).empty;
+        var lines = std.mem.splitScalar(u8, raw, '\n');
+        var empty_lines: usize = 0;
+        while (lines.next()) |line| {
+            const content = std.mem.trim(u8, line, " \t\r");
+            if (content.len == 0) {
+                empty_lines += 1;
+                continue;
+            }
+            if (out.items.len > 0) {
+                if (empty_lines == 0) try out.append(self.allocator, ' ') else try out.appendNTimes(self.allocator, '\n', empty_lines);
+            }
+            try out.appendSlice(self.allocator, content);
+            empty_lines = 0;
+        }
+        return out.toOwnedSlice(self.allocator);
+    }
+
+    fn isBlank(c: u8) bool {
+        return c == ' ' or c == '\t' or c == '\r';
+    }
+
+    /// Anchor names run up to whitespace or a flow indicator, so `&a:` names `a:`.
     fn scanAnchorName(self: *Scanner) ![]const u8 {
         const start = self.pos;
-        while (self.pos < self.input.len) {
-            const c = self.input[self.pos];
-            if (!std.ascii.isAlphanumeric(c) and c != '_' and c != '-') {
-                break;
-            }
+        while (self.pos < self.input.len and !self.isWhitespace(self.input[self.pos]) and !isFlowIndicator(self.input[self.pos])) {
             self.advance();
         }
         return self.input[start..self.pos];
+    }
+
+    fn isFlowIndicator(c: u8) bool {
+        return std.mem.indexOfScalar(u8, ",[]{}", c) != null;
     }
 
     fn scanTag(self: *Scanner) ![]const u8 {
         const start = self.pos;
         self.advance(); // Skip !
 
+        if (self.pos < self.input.len and self.input[self.pos] == '<') {
+            // A verbatim tag `!<...>` may hold any URI character.
+            while (self.pos < self.input.len and self.input[self.pos] != '>' and !self.isWhitespace(self.input[self.pos])) {
+                self.advance();
+            }
+            self.advance();
+            return self.input[start..self.pos];
+        }
+
         if (self.pos < self.input.len and self.input[self.pos] == '!') {
             // !! prefix for global tags
             self.advance();
         }
 
-        while (self.pos < self.input.len) {
-            const c = self.input[self.pos];
-            if (self.isWhitespace(c)) {
-                break;
-            }
+        while (self.pos < self.input.len and !self.isWhitespace(self.input[self.pos]) and !isFlowIndicator(self.input[self.pos])) {
             self.advance();
         }
 
-        return self.input[start..self.pos];
+        return self.expandTag(self.input[start..self.pos]);
     }
 
-    fn skipWhitespaceAndComments(self: *Scanner) void {
+    /// Rewrites a tag whose handle a %TAG directive declared; core types come back as `!!name`.
+    fn expandTag(self: *Scanner, raw: []const u8) ![]const u8 {
+        if (std.mem.startsWith(u8, raw, "!<")) return raw;
+        const handle_len = if (std.mem.indexOfScalarPos(u8, raw, 1, '!')) |i| i + 1 else 1;
+        for (self.tag_handles.items) |h| {
+            if (!std.mem.eql(u8, h.handle, raw[0..handle_len])) continue;
+            const core = "tag:yaml.org,2002:";
+            if (std.mem.startsWith(u8, h.prefix, core)) {
+                return std.mem.concat(self.allocator, u8, &.{ "!!", h.prefix[core.len..], raw[handle_len..] });
+            }
+            return std.mem.concat(self.allocator, u8, &.{ h.prefix, raw[handle_len..] });
+        }
+        return raw;
+    }
+
+    fn recordDirective(self: *Scanner, line: []const u8) !void {
+        var parts = std.mem.tokenizeAny(u8, line, " \t");
+        if (!std.mem.eql(u8, parts.next() orelse return, "%TAG")) return;
+        const handle = parts.next() orelse return;
+        const prefix = parts.next() orelse return;
+        try self.tag_handles.append(self.allocator, .{ .handle = handle, .prefix = prefix });
+    }
+
+    fn skipWhitespaceAndComments(self: *Scanner) !void {
         while (self.pos < self.input.len) {
             const c = self.input[self.pos];
-            if (c == '#') {
-                // Skip comment until end of line
+            // '%' cannot start a plain scalar, so at column 0 it always opens a directive.
+            if (c == '#' or (c == '%' and self.column == 1)) {
+                const line_start = self.pos;
                 while (self.pos < self.input.len and self.input[self.pos] != '\n') {
                     self.advance();
                 }
+                if (c == '%') try self.recordDirective(self.input[line_start..self.pos]);
             } else if (self.isWhitespace(c)) {
                 self.advance();
             } else {
@@ -520,6 +692,19 @@ pub const Scanner = struct {
     fn isWhitespace(self: *Scanner, c: u8) bool {
         _ = self;
         return c == ' ' or c == '\t' or c == '\n' or c == '\r';
+    }
+
+    /// A ':' is an indicator before whitespace and, inside flow collections, before a flow indicator.
+    fn isValueIndicatorAt(self: *Scanner, pos: usize) bool {
+        if (self.isWhitespaceOrEnd(pos + 1)) return true;
+        return self.flow_level > 0 and isFlowIndicator(self.input[pos + 1]);
+    }
+
+    /// Markers only count at the start of a line and before whitespace, so `---word` is content.
+    fn isDocumentMarker(self: *Scanner, marker: []const u8) bool {
+        return self.column == 1 and
+            std.mem.startsWith(u8, self.input[self.pos..], marker) and
+            self.isWhitespaceOrEnd(self.pos + marker.len);
     }
 
     fn isWhitespaceOrEnd(self: *Scanner, pos: usize) bool {

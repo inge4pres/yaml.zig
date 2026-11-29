@@ -121,5 +121,57 @@ test "value format" {
     const out = try std.fmt.allocPrint(testing.allocator, "{f}", .{parsed.value});
     defer testing.allocator.free(out);
 
-    try testing.expectEqualStrings("{items: [1, \"two\"]}", out);
+    // Keys print like any value, so a string key is quoted and an int key is not.
+    try testing.expectEqualStrings("{\"items\": [1, \"two\"]}", out);
+}
+
+test "mapping keys are any value and keep insertion order" {
+    var val = Value.initMapping(testing.allocator);
+    defer val.deinit(testing.allocator);
+    const map = val.asMapping().?;
+
+    try map.put(Value.fromInt(200), try Value.fromString(testing.allocator, "ok"));
+    try map.put(try testing.allocator.dupe(u8, "b"), Value.fromBool(true));
+    var seq_key = Value.initSequence(testing.allocator);
+    try seq_key.asSequence().?.append(testing.allocator, Value.fromInt(1));
+    try map.put(seq_key, Value.fromInt(3));
+    try map.put(Value{ .null = {} }, Value.fromInt(4));
+
+    try testing.expectEqualStrings("ok", map.get(Value.fromInt(200)).?.asString().?);
+    try testing.expect(map.get("200") == null);
+    try testing.expectEqual(true, map.get("b").?.asBool().?);
+    try testing.expectEqual(@as(i64, 4), map.get(Value{ .null = {} }).?.asInt().?);
+
+    // An equal sequence finds the entry.
+    var probe = Value.initSequence(testing.allocator);
+    defer probe.deinit(testing.allocator);
+    try probe.asSequence().?.append(testing.allocator, Value.fromInt(1));
+    try testing.expectEqual(@as(i64, 3), map.get(probe).?.asInt().?);
+
+    try testing.expectEqual(@as(i64, 200), map.keys()[0].asInt().?);
+    try testing.expectEqualStrings("b", map.keys()[1].asString().?);
+    try testing.expect(map.keys()[3].isNull());
+}
+
+test "values compare structurally and mappings ignore entry order" {
+    var a = Value.initMapping(testing.allocator);
+    defer a.deinit(testing.allocator);
+    try a.asMapping().?.put(try testing.allocator.dupe(u8, "x"), Value.fromInt(1));
+    try a.asMapping().?.put(try testing.allocator.dupe(u8, "y"), Value.fromInt(2));
+
+    var b = Value.initMapping(testing.allocator);
+    defer b.deinit(testing.allocator);
+    try b.asMapping().?.put(try testing.allocator.dupe(u8, "y"), Value.fromInt(2));
+    try b.asMapping().?.put(try testing.allocator.dupe(u8, "x"), Value.fromInt(1));
+
+    try testing.expect(a.eql(b));
+    try testing.expectEqual(a.hash(), b.hash());
+
+    b.asMapping().?.getPtr("y").?.* = Value.fromInt(3);
+    try testing.expect(!a.eql(b));
+    try testing.expect(!Value.fromInt(1).eql(Value.fromFloat(1.0)));
+
+    var copy = try a.deepCopy(testing.allocator);
+    defer copy.deinit(testing.allocator);
+    try testing.expect(copy.eql(a));
 }

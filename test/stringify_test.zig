@@ -192,8 +192,8 @@ test "stringify: simple mapping" {
 
     try stringify(value, &w.writer);
 
-    // Keys should be sorted: active, count, name
-    const expected = "active: true\ncount: 100\nname: yaml.zig\n";
+    // Keys keep their insertion order.
+    const expected = "name: yaml.zig\ncount: 100\nactive: true\n";
     try testing.expectEqualStrings(expected, w.written());
 }
 
@@ -305,4 +305,47 @@ test "stringify: serializeToWriterWithOptions" {
 
     const expected = "- 1\n- 2\n- 3\n";
     try testing.expectEqualStrings(expected, w.written());
+}
+
+test "stringify: mapping keys of any type round trip in insertion order" {
+    const allocator = testing.allocator;
+    const input =
+        \\b: 1
+        \\a: 2
+        \\3: int key
+        \\~: null key
+        \\"4": string key
+        \\? - x
+        \\  - y
+        \\: seq key
+        \\? k: v
+        \\: map key
+        \\[]: empty
+        \\
+    ;
+    var parsed = try yaml.parseFromSlice(allocator, input);
+    defer parsed.deinit();
+
+    var w = std.Io.Writer.Allocating.init(allocator);
+    defer w.deinit();
+    try stringify(parsed.value, &w.writer);
+
+    try testing.expectEqualStrings(
+        \\b: 1
+        \\a: 2
+        \\3: int key
+        \\null: null key
+        \\"4": string key
+        \\? - x
+        \\  - y
+        \\: seq key
+        \\? k: v
+        \\: map key
+        \\[]: empty
+        \\
+    , w.written());
+
+    var reparsed = try yaml.parseFromSlice(allocator, w.written());
+    defer reparsed.deinit();
+    try testing.expect(reparsed.value.eql(parsed.value));
 }

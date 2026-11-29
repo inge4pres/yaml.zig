@@ -10,13 +10,13 @@ Requires **Zig 0.17.1**.
 
 The YAML parser and serializer are both fully functional and pass all tests. You can both read and write YAML files.
 
-**Test Coverage:** 118/118 tests passing (100%) - Zero memory leaks
+**Test Coverage:** 139/139 tests passing (100%) - Zero memory leaks
 
 ### YAML Test Suite Compliance
 
 This library is tested against the [official YAML Test Suite](https://github.com/yaml/yaml-test-suite), which contains hundreds of test cases covering YAML 1.2.2 specification compliance.
 
-**Current Results:** 277/435 tests passing (63.7%)
+**Current Results:** 332/435 tests passing (76.3%)
 
 The test suite is integrated into the CI/CD pipeline and runs on every commit and pull request.
 
@@ -39,6 +39,7 @@ The test suite is integrated into the CI/CD pipeline and runs on every commit an
 
 ### Recently Added ✨
 - ✅ **Serialization (stringify)** - Writing YAML from values
+- ✅ **Any Value as a Mapping Key** - Keys are typed (`1: a` has an int key) and may be sequences or mappings (`? - a`, `[a, b]: c`); mappings keep insertion order
 - ✅ **File I/O Helpers** - `parseFromFile()` and `serializeToFile()` convenience functions
 - ✅ **Writer API Support** - `serializeToWriter()` and `serializeToWriterWithOptions()` for `std.Io.Writer`
 
@@ -123,12 +124,14 @@ if (value.asSequence()) |seq| {
 }
 
 if (value.asMapping()) |map| {
-    var iter = map.iterator();
-    while (iter.next()) |entry| {
-        const key = entry.key_ptr.*;
-        const val = entry.value_ptr.*;
+    // Keys are Values, in insertion order
+    for (map.keys(), map.values()) |key, val| {
         // Process key-value pairs
     }
+
+    // `get` takes a string for string keys, or any Value
+    const name = map.get("name");
+    const ok = map.get(yaml.Value.fromInt(200));
 }
 ```
 
