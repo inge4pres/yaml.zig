@@ -37,11 +37,13 @@ jobs:
       continue-on-error: true
       run: |
         echo "## YAML Test Suite Results" >> $GITHUB_STEP_SUMMARY
-        ./zig-out/bin/yaml-test-suite test/suite | tee test_results.txt
+        # The runner reports on stderr and exits non-zero on any failure.
+        ./zig-out/bin/yaml-test-suite test/suite 2>&1 | tee test_results.txt || true
+        sed -n '/=== YAML Test Suite Results ===/,$p' test_results.txt > test_summary.txt
 
         # Add results to step summary
         echo '```' >> $GITHUB_STEP_SUMMARY
-        cat test_results.txt >> $GITHUB_STEP_SUMMARY
+        cat test_summary.txt >> $GITHUB_STEP_SUMMARY
         echo '```' >> $GITHUB_STEP_SUMMARY
 
         # Create detailed failed tests report
@@ -51,7 +53,7 @@ jobs:
           echo "" >> $GITHUB_STEP_SUMMARY
           echo "| Test ID | Error |" >> $GITHUB_STEP_SUMMARY
           echo "|---------|-------|" >> $GITHUB_STEP_SUMMARY
-          grep "❌" test_results.txt | while IFS=: read -r marker rest; do
+          grep '^❌ ' test_summary.txt | grep -v '^❌ Failed:' | while IFS=: read -r marker rest; do
             TEST_ID=$(echo "$marker" | sed 's/❌ //')
             ERROR=$(echo "$rest" | sed 's/^ *//')
             if [ -z "$ERROR" ]; then
@@ -66,7 +68,9 @@ jobs:
       uses: actions/upload-artifact@v4
       with:
         name: yaml-test-suite-results
-        path: test_results.txt
+        path: |
+          test_results.txt
+          test_summary.txt
         retention-days: 30
 
     - name: Check test results
@@ -101,7 +105,8 @@ jobs:
 
           let testResults = '';
           try {
-            testResults = fs.readFileSync('test_results.txt', 'utf8');
+            // Per-case lines would exceed the 65536-char comment limit.
+            testResults = fs.readFileSync('test_summary.txt', 'utf8');
           } catch (error) {
             testResults = 'Failed to read test results';
           }

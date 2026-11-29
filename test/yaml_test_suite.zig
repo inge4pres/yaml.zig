@@ -51,18 +51,30 @@ fn runTestSuite(allocator: std.mem.Allocator, io: std.Io, suite_dir: []const u8,
     var dir = try std.Io.Dir.cwd().openDir(io, suite_dir, .{ .iterate = true });
     defer dir.close(io);
 
+    try runEntries(allocator, io, dir, "", results);
+}
+
+/// Cases nest at different depths (`ID`, `ID/00`, `tags/<tag>/ID[/00]`), and
+/// the `tags/` entries are symlinks to the case directories.
+fn runEntries(allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, prefix: []const u8, results: *std.ArrayList(TestResult)) anyerror!void {
     var it = dir.iterate();
     while (try it.next(io)) |entry| {
-        if (entry.kind != .directory) continue;
-
-        // Each test case is in a directory with a specific ID
-        const test_id = entry.name;
-        try runSingleTest(allocator, io, dir, test_id, results);
+        if (entry.kind != .directory and entry.kind != .sym_link) continue;
+        // `name/` repeats every case under its title; `tags/` is kept to report per-feature results.
+        if (prefix.len == 0 and std.mem.eql(u8, entry.name, "name")) continue;
+        const test_id = if (prefix.len == 0)
+            try allocator.dupe(u8, entry.name)
+        else
+            try std.fmt.allocPrint(allocator, "{s}/{s}", .{ prefix, entry.name });
+        defer allocator.free(test_id);
+        try runTestDir(allocator, io, dir, entry.name, test_id, results);
     }
 }
 
-fn runSingleTest(allocator: std.mem.Allocator, io: std.Io, suite_dir: std.Io.Dir, test_id: []const u8, results: *std.ArrayList(TestResult)) !void {
-    var test_dir = suite_dir.openDir(io, test_id, .{ .iterate = true }) catch |err| {
+fn runTestDir(allocator: std.mem.Allocator, io: std.Io, parent_dir: std.Io.Dir, dir_name: []const u8, test_id: []const u8, results: *std.ArrayList(TestResult)) anyerror!void {
+    var test_dir = parent_dir.openDir(io, dir_name, .{ .iterate = true }) catch |err| {
+        // A symlink to a file is not a case.
+        if (err == error.NotDir) return;
         const error_msg = try std.fmt.allocPrint(allocator, "Failed to open test directory: {}", .{err});
         try results.append(allocator, .{
             .name = try allocator.dupe(u8, test_id),
@@ -73,43 +85,14 @@ fn runSingleTest(allocator: std.mem.Allocator, io: std.Io, suite_dir: std.Io.Dir
     };
     defer test_dir.close(io);
 
-    // Check if this is a multi-test directory (has numeric subdirectories)
-    // by trying to access in.yaml - if it doesn't exist, it's a parent directory
+    // A directory without in.yaml groups cases (`ID/00`, `tags/<tag>`).
     test_dir.access(io, "in.yaml", .{}) catch {
-        // This is a parent directory with subdirectories like 00, 01, 02
-        // Run each subtest
-        var subdir_iter = test_dir.iterate();
-        while (try subdir_iter.next(io)) |entry| {
-            if (entry.kind != .directory) continue;
-            const subtest_id = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ test_id, entry.name });
-            try runSubTest(allocator, io, test_dir, entry.name, subtest_id, results);
-        }
+        try runEntries(allocator, io, test_dir, test_id, results);
         return;
     };
 
-    // Single test case
     std.debug.print("Testing: {s}... ", .{test_id});
-    const owned_test_id = try allocator.dupe(u8, test_id);
-    try runTestCase(allocator, io, test_dir, owned_test_id, results);
-}
-
-fn runSubTest(allocator: std.mem.Allocator, io: std.Io, parent_dir: std.Io.Dir, subdir_name: []const u8, full_test_id: []const u8, results: *std.ArrayList(TestResult)) !void {
-    std.debug.print("Testing: {s}... ", .{full_test_id});
-
-    var test_dir = parent_dir.openDir(io, subdir_name, .{}) catch |err| {
-        const error_msg = try std.fmt.allocPrint(allocator, "Failed to open subtest directory: {}", .{err});
-        try results.append(allocator, .{
-            .name = try allocator.dupe(u8, full_test_id),
-            .passed = false,
-            .error_msg = error_msg,
-        });
-        std.debug.print("❌ (open failed)\n", .{});
-        return;
-    };
-    defer test_dir.close(io);
-
-    // full_test_id is already allocated by the caller, pass it directly
-    try runTestCase(allocator, io, test_dir, full_test_id, results);
+    try runTestCase(allocator, io, test_dir, try allocator.dupe(u8, test_id), results);
 }
 
 fn runTestCase(allocator: std.mem.Allocator, io: std.Io, test_dir: std.Io.Dir, test_id: []const u8, results: *std.ArrayList(TestResult)) !void {
