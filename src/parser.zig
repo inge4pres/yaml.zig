@@ -97,7 +97,12 @@ pub const Parser = struct {
     pub fn parseDocument(self: *Parser) !Value {
         const token = try self.nextToken() orelse return .{ .null = {} };
         if (token != .document_start) self.pushBack(token);
-        return self.parseBlockNode(null, false);
+        const root = try self.parseBlockNode(null, false);
+        // Anything else before the next document marker is content the root node could not hold.
+        switch (try self.peekToken() orelse return root) {
+            .stream_end, .document_start, .document_end => return root,
+            else => return ParseError.UnexpectedToken,
+        }
     }
 
     /// Parses the block node owned by the indicator or key at column `parent` (null at the document
@@ -291,7 +296,7 @@ pub const Parser = struct {
             switch (token) {
                 .stream_end => return ParseError.UnexpectedEndOfStream,
                 .flow_sequence_end => break,
-                .flow_entry => continue,
+                .flow_entry => return ParseError.UnexpectedToken,
                 // `[: value]` and `[? key: value]` hold a single pair mapping.
                 .key, .value => try seq.append(self.allocator, try self.singlePairMapping(try self.parseFlowPair(token))),
                 else => {
@@ -322,7 +327,7 @@ pub const Parser = struct {
             switch (token) {
                 .stream_end => return ParseError.UnexpectedEndOfStream,
                 .flow_mapping_end => break,
-                .flow_entry => continue,
+                .flow_entry => return ParseError.UnexpectedToken,
                 else => {
                     const pair = try self.parseFlowPair(token);
                     try map.put(pair.key, pair.value);
@@ -334,10 +339,13 @@ pub const Parser = struct {
         return val;
     }
 
-    /// Flow entries are separated by ',' up to the closing bracket.
+    /// Flow entries are separated by ',' up to the closing bracket; the ',' after an entry is
+    /// consumed here, so any other one marks an empty entry.
     fn expectFlowEntryEnd(self: *Parser, end: std.meta.Tag(Token)) !void {
         const token = try self.peekToken() orelse return ParseError.UnexpectedEndOfStream;
-        if (token != .flow_entry and token != end) return ParseError.UnexpectedToken;
+        if (token == .flow_entry) {
+            _ = try self.nextToken();
+        } else if (token != end) return ParseError.UnexpectedToken;
     }
 
     /// Parses a flow pair from its first token: `key: value`, `key`, `: value` or `? key: value`.

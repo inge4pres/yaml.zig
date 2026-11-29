@@ -665,3 +665,36 @@ test "parse sequences and mappings as mapping keys" {
     try testing.expectEqualStrings("j", flow.keys()[1].mapping.get("i").?.asString().?);
     try testing.expectEqualStrings("k", flow.values()[1].asString().?);
 }
+
+test "reject a comment not separated from the token before it" {
+    for ([_][]const u8{ "key: \"value\"# c\n", "[ a, b,#c\n]", "[ a ]#c\n", "block: ># c\n  scalar\n" }) |input| {
+        try testing.expectError(error.InvalidSyntax, parseFromSlice(testing.allocator, input));
+    }
+    var parsed = try parseFromSlice(testing.allocator, "a#b # c\n");
+    defer parsed.deinit();
+    try testing.expectEqualStrings("a#b", parsed.value.asString().?);
+}
+
+test "reject content after the root node" {
+    for ([_][]const u8{ "- a\n- b\ninvalid\n", "key: \"v\" trailing\n", "[ a ] ]\n", "- { y: z }- invalid\n" }) |input| {
+        try testing.expectError(error.UnexpectedToken, parseFromSlice(testing.allocator, input));
+    }
+    var parsed = try parseFromSlice(testing.allocator, "a: b\n...\n---\nc\n");
+    defer parsed.deinit();
+    try testing.expectEqualStrings("b", parsed.value.asMapping().?.get("a").?.asString().?);
+}
+
+test "reject empty flow entries" {
+    for ([_][]const u8{ "[ , a ]", "[ a, , ]", "{ , a: b }", "{ a: b, , }" }) |input| {
+        try testing.expectError(error.UnexpectedToken, parseFromSlice(testing.allocator, input));
+    }
+    var parsed = try parseFromSlice(testing.allocator, "[ a, b, ]");
+    defer parsed.deinit();
+    try testing.expectEqual(@as(usize, 2), parsed.value.asSequence().?.items.len);
+}
+
+test "block scalar indicator on its own line is indented from its key" {
+    var parsed = try parseFromSlice(testing.allocator, "folded:\n   !foo\n  >1\n value\n");
+    defer parsed.deinit();
+    try testing.expectEqualStrings("value\n", parsed.value.asMapping().?.get("folded").?.asString().?);
+}

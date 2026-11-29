@@ -371,8 +371,10 @@ pub const Scanner = struct {
             } else break;
             self.advance();
         }
+        const header_end = self.pos;
         self.skipWhitespaceOnLine();
         if (self.pos < self.input.len and self.input[self.pos] == '#') {
+            if (self.pos == header_end) return error.InvalidSyntax;
             while (self.pos < self.input.len and self.input[self.pos] != '\n') self.advance();
         }
         if (self.pos < self.input.len) {
@@ -474,7 +476,25 @@ pub const Scanner = struct {
         }
         if (p < start) return first - line_start + 1;
         if (indicator) |i| return i - line_start + 1;
+        // The node opens its line, so it belongs to the closest earlier line indented less.
+        if (self.ownerLineEnd(line_start, first - line_start)) |end| return self.plainContinuationIndent(end);
         return first - line_start;
+    }
+
+    /// Where the closest line before `line_start` with content indented less than `indent` ends.
+    fn ownerLineEnd(self: *Scanner, line_start: usize, indent: usize) ?usize {
+        var end = line_start;
+        while (end > 0) {
+            end -= 1;
+            const start = if (std.mem.lastIndexOfScalar(u8, self.input[0..end], '\n')) |i| i + 1 else 0;
+            var p = start;
+            while (p < end and self.input[p] == ' ') p += 1;
+            const line_indent = p - start;
+            while (p < end and isBlank(self.input[p])) p += 1;
+            if (p < end and self.input[p] != '#' and line_indent < indent) return end;
+            end = start;
+        }
+        return null;
     }
 
     /// A block plain scalar goes on past the line break at `newline` when the next non-empty line reaches
@@ -645,6 +665,8 @@ pub const Scanner = struct {
             const c = self.input[self.pos];
             // '%' cannot start a plain scalar, so at column 0 it always opens a directive.
             if (c == '#' or (c == '%' and self.column == 1)) {
+                // A comment is separated from the token before it.
+                if (c == '#' and self.pos > 0 and !self.isWhitespace(self.input[self.pos - 1])) return error.InvalidSyntax;
                 const line_start = self.pos;
                 while (self.pos < self.input.len and self.input[self.pos] != '\n') {
                     self.advance();
