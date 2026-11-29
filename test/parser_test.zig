@@ -698,3 +698,71 @@ test "block scalar indicator on its own line is indented from its key" {
     defer parsed.deinit();
     try testing.expectEqualStrings("value\n", parsed.value.asMapping().?.get("folded").?.asString().?);
 }
+
+test "reject malformed quoted scalars" {
+    for ([_][]const u8{ "key: \"open\n", "'\n...\n'", "\"\n---\n\"", "quoted: \"a\nb\"", "foo: \"bar\n\tbaz\"" }) |input| {
+        try testing.expectError(error.InvalidSyntax, parseFromSlice(testing.allocator, input));
+    }
+    var parsed = try parseFromSlice(testing.allocator, "quoted: \"a\n b\"");
+    defer parsed.deinit();
+    try testing.expectEqualStrings("a b", parsed.value.asMapping().?.get("quoted").?.asString().?);
+}
+
+test "reject flow content left of its owner, lone dashes and commas in tags" {
+    for ([_][]const u8{ "flow: [a,\nb]", "- [\n\tfoo,\n foo\n ]", "[-]", "- !!str, x" }) |input| {
+        try testing.expectError(error.InvalidSyntax, parseFromSlice(testing.allocator, input));
+    }
+    var parsed = try parseFromSlice(testing.allocator, "\t[\n\t]");
+    defer parsed.deinit();
+    try testing.expectEqual(@as(usize, 0), parsed.value.asSequence().?.items.len);
+}
+
+test "validate directives and every document in the stream" {
+    for ([_][]const u8{
+        "%YAML 1.2\n",
+        "%YAML 1.2\n...\n",
+        "%YAML 1.2\n%YAML 1.2\n---\n",
+        "%YAML 1.2 foo\n---\n",
+        "---\nkey: value\n%YAML 1.2\n---\n",
+        "%TAG !p! tag:x:\n--- !p!A\na\n--- !p!B\nb\n",
+        "---\na\n... invalid\n",
+        "a\n---\n[b\n",
+    }) |input| {
+        try expectParseFailure(input);
+    }
+    var parsed = try parseFromSlice(testing.allocator, "%YAML 1.2\n---\na\n...\n%YAML 1.2\n---\nb\n");
+    defer parsed.deinit();
+    try testing.expectEqualStrings("a", parsed.value.asString().?);
+}
+
+test "reject misplaced block collections and properties" {
+    for ([_][]const u8{
+        "key: - a\n     - b",
+        "a: b: c",
+        "--- &x a: b",
+        "a:\n\tb: c",
+        "key1: &a v\nkey2: &b *a",
+        "&x - a",
+        "seq:\n&x\n- a",
+        "key: &x\n!!map\n  a: b",
+        "top: &a\n  &b v",
+    }) |input| {
+        try expectParseFailure(input);
+    }
+    var parsed = try parseFromSlice(testing.allocator, "a: &x 1\ntop: &m\n  *x : 2\n");
+    defer parsed.deinit();
+    var top = parsed.value.asMapping().?.get("top").?;
+    try testing.expectEqual(@as(i64, 2), top.asMapping().?.get(Value{ .int = 1 }).?.asInt().?);
+}
+
+test "reject block scalars indented by tabs or below their leading empty lines" {
+    for ([_][]const u8{ "foo: |\n\t\nbar: 1", "a: >\n   \n x\n" }) |input| {
+        try testing.expectError(error.InvalidSyntax, parseFromSlice(testing.allocator, input));
+    }
+}
+
+fn expectParseFailure(input: []const u8) !void {
+    var parsed = parseFromSlice(testing.allocator, input) catch return;
+    parsed.deinit();
+    return error.TestExpectedError;
+}

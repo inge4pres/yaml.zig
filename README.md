@@ -16,7 +16,7 @@ The YAML parser and serializer are both fully functional and pass all tests. You
 
 This library is tested against the [official YAML Test Suite](https://github.com/yaml/yaml-test-suite), which contains hundreds of test cases covering YAML 1.2.2 specification compliance.
 
-**Current Results:** 332/435 tests passing (76.3%)
+**Current Results:** 1552/1552 tests passing (402 cases, each also run under its `tags/` folders)
 
 The test suite is integrated into the CI/CD pipeline and runs on every commit and pull request.
 

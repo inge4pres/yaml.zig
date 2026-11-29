@@ -39,7 +39,14 @@ pub const Parser = struct {
 
     const Position = struct { line: usize, column: usize, after_tab: bool = false };
     const Lookahead = struct { token: Token, pos: Position };
-    const Properties = struct { anchor: ?[]const u8 = null, tag: ?[]const u8 = null };
+    const Properties = struct {
+        anchor: ?[]const u8 = null,
+        tag: ?[]const u8 = null,
+        // An anchor on an earlier line than `anchor`, which only a mapping whose first key takes `anchor` can hold.
+        outer_anchor: ?[]const u8 = null,
+        // Where the properties on the last line holding any start.
+        line_start: ?Position = null,
+    };
     const Pair = struct { key: Value, value: Value };
 
     pub fn init(allocator: Allocator, input: []const u8) !Parser {
@@ -95,9 +102,11 @@ pub const Parser = struct {
     }
 
     pub fn parseDocument(self: *Parser) !Value {
+        // An alias cannot refer to a node in an earlier document.
+        self.anchors.clearRetainingCapacity();
         const token = try self.nextToken() orelse return .{ .null = {} };
         if (token != .document_start) self.pushBack(token);
-        const root = try self.parseBlockNode(null, false);
+        const root = try self.parseBlockNode(null, false, token != .document_start);
         // Anything else before the next document marker is content the root node could not hold.
         switch (try self.peekToken() orelse return root) {
             .stream_end, .document_start, .document_end => return root,
@@ -105,15 +114,36 @@ pub const Parser = struct {
         }
     }
 
+    /// Consumes the `...` markers after a document; false at the end of the stream.
+    fn skipDocumentEnds(self: *Parser) !bool {
+        while (true) {
+            const token = try self.nextToken() orelse return false;
+            switch (token) {
+                .stream_end => return false,
+                .document_end => {},
+                else => {
+                    self.pushBack(token);
+                    return true;
+                },
+            }
+        }
+    }
+
     /// Parses the block node owned by the indicator or key at column `parent` (null at the document
     /// root). The node is empty when the next token belongs to an enclosing collection. A mapping
-    /// value may be a sequence at its key's own column (`seq_at_parent`).
-    fn parseBlockNode(self: *Parser, parent: ?usize, seq_at_parent: bool) ParseError!Value {
+    /// value may be a sequence at its key's own column (`seq_at_parent`). Only an indicator lets a block
+    /// collection start on its own line (`inline_collection`), unlike an implicit key or `---`.
+    fn parseBlockNode(self: *Parser, parent: ?usize, seq_at_parent: bool, inline_collection: bool) ParseError!Value {
         const owner_line = self.pos.line;
+        // Properties at or left of the owner on a later line belong to an enclosing collection.
+        if (parent) |p| if (try self.peekToken()) |next| {
+            const at = self.peeked.?.pos;
+            if ((next == .anchor or next == .tag) and at.line != owner_line and at.column <= p) return .{ .null = {} };
+        };
         const first = try self.nextToken() orelse return .{ .null = {} };
         const start = self.pos;
         var props: Properties = .{};
-        const token = try self.readProperties(first, &props);
+        const token = try self.readProperties(first, &props, parent);
 
         if (self.endsBlockNode(token, parent, seq_at_parent)) {
             self.pushBack(token);
@@ -126,41 +156,74 @@ pub const Parser = struct {
             .scalar, .alias => try self.valueFollowsOnLine(key_line),
             else => false,
         };
-        // A compact collection on its indicator's line is indented by spaces only.
-        if ((starts_mapping or token == .block_entry) and parent != null and start.line == owner_line and start.after_tab) {
+        // Properties on the first key's line belong to that key, earlier ones to the mapping.
+        const key_start = props.line_start orelse start;
+        const on_key_line = key_start.line == key_line;
+        if (props.outer_anchor != null and !on_key_line) return ParseError.InvalidSyntax;
+
+        // Block collections are indented by spaces only, also when compact on their indicator's line.
+        if ((starts_mapping or token == .block_entry) and parent != null and start.after_tab) {
             return ParseError.InvalidSyntax;
         }
+        if ((starts_mapping or token == .block_entry) and !inline_collection and key_line == owner_line) {
+            return ParseError.InvalidSyntax;
+        }
+        // Properties cannot precede a '-' on its line.
+        if (token == .block_entry and first != .block_entry and start.line == key_line) return ParseError.InvalidSyntax;
         if (token == .block_entry) return self.finishNode(props.anchor, try self.parseBlockSequence(self.pos.column));
 
-        // Properties on the first key's line belong to that key, earlier ones to the mapping.
-        const on_key_line = start.line == key_line;
         const key_props: Properties = if (on_key_line) props else .{};
-        const mapping_anchor = if (on_key_line) null else props.anchor;
-        const column = if (on_key_line) start.column else self.pos.column;
+        const mapping_anchor = props.outer_anchor orelse if (on_key_line) null else props.anchor;
+        const column = if (on_key_line) key_start.column else self.pos.column;
 
         if (starts_mapping) {
             const key = try self.parseBlockKey(column, token, key_props);
             return self.finishNode(mapping_anchor, try self.parseBlockMapping(column, key, token == .key, key_line));
         }
-        if (token == .scalar) return self.finishNode(props.anchor, try self.parseScalar(token.scalar, props.tag));
+        // Any node but a mapping takes a single anchor.
+        const single_anchor = props.outer_anchor == null;
+        if (token == .scalar) {
+            if (!single_anchor) return ParseError.InvalidSyntax;
+            return self.finishNode(props.anchor, try self.parseScalar(token.scalar, props.tag));
+        }
 
         // A flow collection is a key when a ':' follows it on its line.
         const node = try self.parseValue(token);
-        if (!try self.valueFollowsOnLine(key_line)) return self.finishNode(props.anchor, node);
+        if (!try self.valueFollowsOnLine(key_line)) {
+            if (!single_anchor) return ParseError.InvalidSyntax;
+            return self.finishNode(props.anchor, node);
+        }
+        if (!inline_collection and key_line == owner_line) return ParseError.InvalidSyntax;
         const key = try self.finishNode(key_props.anchor, node);
         return self.finishNode(mapping_anchor, try self.parseBlockMapping(column, key, false, key_line));
     }
 
-    /// Consumes the anchor and tag in front of a node and returns the token after them.
-    fn readProperties(self: *Parser, first: Token, props: *Properties) !Token {
+    /// Consumes the anchor and tag in front of a node and returns the token after them. Properties on
+    /// later lines stay right of the owner's column `bound`.
+    /// shortcut: `key: &a` followed by `&b key2: v` at the key's column fails instead of giving `key` an empty value; push back two tokens to support it.
+    fn readProperties(self: *Parser, first: Token, props: *Properties, bound: ?usize) !Token {
         var token = first;
+        var line: usize = undefined;
         while (true) {
+            if ((token == .anchor or token == .tag) and (props.line_start == null or self.pos.line != line)) props.line_start = self.pos;
             switch (token) {
-                .anchor => |a| props.anchor = a,
+                .anchor => |a| {
+                    if (props.anchor) |prev| {
+                        if (self.pos.line == line or props.outer_anchor != null) return ParseError.InvalidSyntax;
+                        props.outer_anchor = prev;
+                    }
+                    props.anchor = a;
+                },
                 .tag => |t| props.tag = t,
+                // An alias is a reference, which takes no properties of its own; earlier lines' go to a mapping.
+                .alias => if ((props.anchor != null or props.tag != null) and self.pos.line == line) return ParseError.InvalidSyntax else return token,
                 else => return token,
             }
+            line = self.pos.line;
             token = try self.nextToken() orelse return ParseError.UnexpectedEndOfStream;
+            if (bound) |b| if ((token == .anchor or token == .tag) and self.pos.line != line and self.pos.column <= b) {
+                return ParseError.InvalidSyntax;
+            };
         }
     }
 
@@ -191,7 +254,7 @@ pub const Parser = struct {
         var val = Value.initSequence(self.allocator);
         const seq = val.asSequence().?;
         while (true) {
-            try seq.append(self.allocator, try self.parseBlockNode(column, false));
+            try seq.append(self.allocator, try self.parseBlockNode(column, false, true));
             if (!try self.peekIsAt(.block_entry, column)) break;
             _ = try self.nextToken();
         }
@@ -217,7 +280,7 @@ pub const Parser = struct {
             }
             _ = try self.nextToken();
             var props: Properties = .{};
-            const token = try self.readProperties(next, &props);
+            const token = try self.readProperties(next, &props, null);
             key_line = self.pos.line;
             explicit = token == .key;
             key = try self.parseBlockKey(column, token, props);
@@ -229,7 +292,7 @@ pub const Parser = struct {
     /// empty key before a ':'.
     fn parseBlockKey(self: *Parser, column: usize, token: Token, props: Properties) !Value {
         const key = switch (token) {
-            .key => try self.parseBlockNode(column, true),
+            .key => try self.parseBlockNode(column, true, true),
             .value => blk: {
                 self.pushBack(token);
                 break :blk try schema.resolveScalar(self.allocator, "", props.tag);
@@ -252,7 +315,7 @@ pub const Parser = struct {
             return .{ .null = {} };
         }
         _ = try self.nextToken();
-        return self.parseBlockNode(column, true);
+        return self.parseBlockNode(column, true, explicit);
     }
 
     /// Parses a flow node, or an alias or flow collection in block context.
@@ -276,7 +339,7 @@ pub const Parser = struct {
     /// A flow node after properties is empty when its entry ends right away.
     fn parseFlowNodeWithProperties(self: *Parser, first: Token) !Value {
         var props: Properties = .{};
-        const token = try self.readProperties(first, &props);
+        const token = try self.readProperties(first, &props, null);
         return self.finishNode(props.anchor, switch (token) {
             .flow_entry, .flow_sequence_end, .flow_mapping_end, .value => blk: {
                 self.pushBack(token);
@@ -413,6 +476,8 @@ pub fn parseFromSlice(allocator: Allocator, input: []const u8) !Parsed {
     defer parser.deinit();
 
     const value = try parser.parseDocument();
+    // Later documents are parsed only to validate the stream.
+    while (try parser.skipDocumentEnds()) _ = try parser.parseDocument();
 
     return Parsed{
         .value = value,

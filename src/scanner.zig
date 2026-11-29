@@ -62,13 +62,21 @@ pub const Scanner = struct {
     done: bool,
     // A quoted scalar or closed flow collection lets a flow ':' follow with no space.
     after_json_node: bool,
+    // Lines inside a block-context flow collection reach past its owner.
+    flow_min_indent: usize,
     // Where the last scanned token starts: 1-based line, 0-based column, and whether a tab is in
     // the blanks right before it on its line.
     token_line: usize,
     token_column: usize,
     token_after_tab: bool,
-    // shortcut: handles persist across documents; reset them per document once multi-document parsing exists.
+    // Directives declare handles for the next document only.
     tag_handles: std.ArrayList(TagHandle),
+    // Directives may appear only before any document or after a `...`, and must be followed by `---`.
+    directives_allowed: bool,
+    directives_pending: bool,
+    yaml_directive_seen: bool,
+    // The line of the last `...`, which holds nothing else.
+    document_end_line: ?usize,
 
     const TagHandle = struct { handle: []const u8, prefix: []const u8 };
 
@@ -84,10 +92,15 @@ pub const Scanner = struct {
             .tokens = std.ArrayList(Token).empty,
             .done = false,
             .after_json_node = false,
+            .flow_min_indent = 0,
             .token_line = 1,
             .token_column = 0,
             .token_after_tab = false,
             .tag_handles = .empty,
+            .directives_allowed = true,
+            .directives_pending = false,
+            .yaml_directive_seen = false,
+            .document_end_line = null,
         };
         try scanner.indent_stack.append(allocator, 0);
         return scanner;
@@ -119,16 +132,41 @@ pub const Scanner = struct {
 
         if (self.pos >= self.input.len) {
             self.done = true;
+            try self.trackDocument(.stream_end);
             return .stream_end;
         }
 
         const token = try self.scanNext();
+        try self.trackDocument(token);
         self.after_json_node = switch (token) {
             .scalar => |s| s.style == .single_quoted or s.style == .double_quoted,
             .flow_sequence_end, .flow_mapping_end => true,
             else => false,
         };
         return token;
+    }
+
+    /// Checks `token` against the document boundaries and the directives before them.
+    fn trackDocument(self: *Scanner, token: Token) !void {
+        if (self.directives_pending and token != .document_start) return error.InvalidSyntax;
+        if (self.document_end_line == self.token_line and token != .stream_end) return error.InvalidSyntax;
+        switch (token) {
+            .document_start => {
+                // Content or a `---` came first, so this starts a document without directives.
+                if (!self.directives_allowed) self.tag_handles.clearRetainingCapacity();
+                self.directives_pending = false;
+                self.yaml_directive_seen = false;
+                self.directives_allowed = false;
+            },
+            .document_end => {
+                self.tag_handles.clearRetainingCapacity();
+                self.directives_allowed = true;
+                self.document_end_line = self.token_line;
+                return;
+            },
+            else => self.directives_allowed = false,
+        }
+        self.document_end_line = null;
     }
 
     fn scanNext(self: *Scanner) !Token {
@@ -139,6 +177,7 @@ pub const Scanner = struct {
         if (self.flow_level > 0 or c == '[' or c == '{') {
             switch (c) {
                 '[' => {
+                    if (self.flow_level == 0) self.flow_min_indent = self.plainContinuationIndent(self.pos);
                     self.advance();
                     self.flow_level += 1;
                     return .flow_sequence_start;
@@ -149,6 +188,7 @@ pub const Scanner = struct {
                     return .flow_sequence_end;
                 },
                 '{' => {
+                    if (self.flow_level == 0) self.flow_min_indent = self.plainContinuationIndent(self.pos);
                     self.advance();
                     self.flow_level += 1;
                     return .flow_mapping_start;
@@ -162,6 +202,8 @@ pub const Scanner = struct {
                     self.advance();
                     return .flow_entry;
                 },
+                // A plain scalar cannot be a lone '-'.
+                '-' => if (self.pos + 1 < self.input.len and isFlowIndicator(self.input[self.pos + 1])) return error.InvalidSyntax,
                 else => {},
             }
         }
@@ -279,10 +321,12 @@ pub const Scanner = struct {
     }
 
     fn scanSingleQuoted(self: *Scanner, indent: usize) !Token.Scalar {
+        const min_indent = self.quotedMinIndent();
         self.advance(); // Skip opening '
         var buf = std.ArrayList(u8).empty;
         defer buf.deinit(self.allocator);
         var keep: usize = 0;
+        var closed = false;
 
         while (self.pos < self.input.len) {
             const c = self.input[self.pos];
@@ -295,10 +339,11 @@ pub const Scanner = struct {
                 } else {
                     // End of string
                     self.advance();
+                    closed = true;
                     break;
                 }
             } else if (c == '\n') {
-                try self.foldQuotedBreak(&buf, keep);
+                try self.foldQuotedBreak(&buf, keep, min_indent);
             } else {
                 try buf.append(self.allocator, c);
                 self.advance();
@@ -307,6 +352,7 @@ pub const Scanner = struct {
             keep = buf.items.len;
         }
 
+        if (!closed) return error.InvalidSyntax;
         const value = try self.allocator.dupe(u8, buf.items);
         return .{
             .value = value,
@@ -316,22 +362,25 @@ pub const Scanner = struct {
     }
 
     fn scanDoubleQuoted(self: *Scanner, indent: usize) !Token.Scalar {
+        const min_indent = self.quotedMinIndent();
         self.advance(); // Skip opening "
         var buf = std.ArrayList(u8).empty;
         defer buf.deinit(self.allocator);
         // Escapes are content, so only whitespace after `keep` is trimmed at a line break.
         var keep: usize = 0;
+        var closed = false;
 
         while (self.pos < self.input.len) {
             const c = self.input[self.pos];
             if (c == '"') {
                 self.advance();
+                closed = true;
                 break;
             } else if (c == '\n') {
-                try self.foldQuotedBreak(&buf, keep);
+                try self.foldQuotedBreak(&buf, keep, min_indent);
             } else if (c == '\\' and self.pos + 1 < self.input.len and self.input[self.pos + 1] == '\n') {
                 self.advance();
-                try self.foldQuotedBreak(&buf, null);
+                try self.foldQuotedBreak(&buf, null, min_indent);
             } else if (c == '\\') {
                 self.advance();
                 if (self.pos < self.input.len) try self.appendEscape(&buf);
@@ -343,6 +392,7 @@ pub const Scanner = struct {
             keep = buf.items.len;
         }
 
+        if (!closed) return error.InvalidSyntax;
         const value = try self.allocator.dupe(u8, buf.items);
         return .{
             .value = value,
@@ -403,6 +453,11 @@ pub const Scanner = struct {
                     else => break,
                 }
             }
+            // The first content line sets the indentation, which leading empty lines cannot exceed,
+            // and a tab cannot stand for it.
+            const line_indent = self.column - 1;
+            if (self.pos < self.input.len and line_indent >= min_indent and line_indent < max_indent) return error.InvalidSyntax;
+            if (self.pos < self.input.len and self.input[self.pos] == '\t' and line_indent < min_indent) return error.InvalidSyntax;
             indent = @max(max_indent, min_indent);
         }
 
@@ -454,7 +509,7 @@ pub const Scanner = struct {
     }
 
     /// The column a continuation line of the block plain scalar at `start` must reach: past the node that
-    /// owns it, or the scalar's own column when it opens its line.
+    /// owns it, or any column for the root.
     /// shortcut: the scanner keeps no block indentation, so the owner is read from the scalar's line: an implicit
     /// key, else the innermost `- `, `? ` or `: ` indicator; properties go with what follows them. Track block indents to drop this.
     fn plainContinuationIndent(self: *Scanner, start: usize) usize {
@@ -462,7 +517,7 @@ pub const Scanner = struct {
         // A node on a document start line is the root, which continues at any column.
         if (std.mem.startsWith(u8, self.input[line_start..], "---") and self.isWhitespaceOrEnd(line_start + 3)) return 0;
         var p = line_start;
-        while (p < start and self.input[p] == ' ') p += 1;
+        while (p < start and isBlank(self.input[p])) p += 1;
         var indicator: ?usize = null;
         while (p + 1 < start and std.mem.indexOfScalar(u8, "-?:", self.input[p]) != null and isBlank(self.input[p + 1])) {
             indicator = p;
@@ -476,9 +531,9 @@ pub const Scanner = struct {
         }
         if (p < start) return first - line_start + 1;
         if (indicator) |i| return i - line_start + 1;
-        // The node opens its line, so it belongs to the closest earlier line indented less.
+        // The node opens its line, so it belongs to the closest earlier line indented less, or is the root.
         if (self.ownerLineEnd(line_start, first - line_start)) |end| return self.plainContinuationIndent(end);
-        return first - line_start;
+        return 0;
     }
 
     /// Where the closest line before `line_start` with content indented less than `indent` ends.
@@ -558,13 +613,20 @@ pub const Scanner = struct {
 
     /// Folds the line break at `pos` inside a quoted scalar into a space, or one newline per empty line
     /// after it. An escaped break (`keep == null`) adds no space and keeps the whitespace before it.
-    fn foldQuotedBreak(self: *Scanner, buf: *std.ArrayList(u8), keep: ?usize) !void {
+    /// Continuation lines are indented by at least `min_indent` spaces and are not document markers.
+    fn foldQuotedBreak(self: *Scanner, buf: *std.ArrayList(u8), keep: ?usize, min_indent: usize) !void {
         if (keep) |k| buf.shrinkRetainingCapacity(k);
         self.advance();
         var empty_lines: usize = 0;
         while (true) {
+            if (self.isDocumentMarker("---") or self.isDocumentMarker("...")) return error.InvalidSyntax;
+            while (self.pos < self.input.len and self.input[self.pos] == ' ') self.advance();
+            const spaces = self.column - 1;
             self.skipWhitespaceOnLine();
-            if (self.pos >= self.input.len or self.input[self.pos] != '\n') break;
+            if (self.pos >= self.input.len or self.input[self.pos] != '\n') {
+                if (self.pos < self.input.len and spaces < min_indent) return error.InvalidSyntax;
+                break;
+            }
             empty_lines += 1;
             self.advance();
         }
@@ -633,6 +695,8 @@ pub const Scanner = struct {
         while (self.pos < self.input.len and !self.isWhitespace(self.input[self.pos]) and !isFlowIndicator(self.input[self.pos])) {
             self.advance();
         }
+        // Flow indicators end a tag only in flow context; in block context they cannot be tag characters.
+        if (self.flow_level == 0 and !self.isWhitespaceOrEnd(self.pos)) return error.InvalidSyntax;
 
         return self.expandTag(self.input[start..self.pos]);
     }
@@ -649,12 +713,27 @@ pub const Scanner = struct {
             }
             return std.mem.concat(self.allocator, u8, &.{ h.prefix, raw[handle_len..] });
         }
+        // Only the `!` and `!!` handles need no declaration.
+        if (handle_len > 2) return error.InvalidSyntax;
         return raw;
     }
 
     fn recordDirective(self: *Scanner, line: []const u8) !void {
+        if (!self.directives_allowed) return error.InvalidSyntax;
+        self.directives_pending = true;
         var parts = std.mem.tokenizeAny(u8, line, " \t");
-        if (!std.mem.eql(u8, parts.next() orelse return, "%TAG")) return;
+        const name = parts.next() orelse return;
+        if (std.mem.eql(u8, name, "%YAML")) {
+            if (self.yaml_directive_seen) return error.InvalidSyntax;
+            self.yaml_directive_seen = true;
+            const version = parts.next() orelse return error.InvalidSyntax;
+            const dot = std.mem.indexOfScalar(u8, version, '.') orelse return error.InvalidSyntax;
+            _ = std.fmt.parseUnsigned(u8, version[0..dot], 10) catch return error.InvalidSyntax;
+            _ = std.fmt.parseUnsigned(u8, version[dot + 1 ..], 10) catch return error.InvalidSyntax;
+            if (parts.next()) |rest| if (rest[0] != '#') return error.InvalidSyntax;
+            return;
+        }
+        if (!std.mem.eql(u8, name, "%TAG")) return;
         const handle = parts.next() orelse return;
         const prefix = parts.next() orelse return;
         try self.tag_handles.append(self.allocator, .{ .handle = handle, .prefix = prefix });
@@ -662,6 +741,7 @@ pub const Scanner = struct {
 
     fn skipWhitespaceAndComments(self: *Scanner) !void {
         while (self.pos < self.input.len) {
+            if (self.flow_level > 0 and self.column == 1 and self.flowLineUnderIndented()) return error.InvalidSyntax;
             const c = self.input[self.pos];
             // '%' cannot start a plain scalar, so at column 0 it always opens a directive.
             if (c == '#' or (c == '%' and self.column == 1)) {
@@ -678,6 +758,21 @@ pub const Scanner = struct {
                 break;
             }
         }
+    }
+
+    /// Whether the line at `pos` holds content of a flow collection with fewer spaces than its owner needs.
+    fn flowLineUnderIndented(self: *Scanner) bool {
+        var p = self.pos;
+        while (p < self.input.len and self.input[p] == ' ') p += 1;
+        const spaces = p - self.pos;
+        while (p < self.input.len and isBlank(self.input[p])) p += 1;
+        if (p >= self.input.len or self.input[p] == '\n' or self.input[p] == '#') return false;
+        return spaces < self.flow_min_indent;
+    }
+
+    /// Quoted scalars in flow context are bounded by their brackets instead.
+    fn quotedMinIndent(self: *Scanner) usize {
+        return if (self.flow_level == 0) self.plainContinuationIndent(self.pos) else 0;
     }
 
     fn skipWhitespaceOnLine(self: *Scanner) void {
